@@ -5,10 +5,12 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 import aeonics.http.HttpException;
 import aeonics.util.Tuples.Tuple;
@@ -49,7 +51,7 @@ public class ProtocolV2
 			ByteArrayOutputStream out = new ByteArrayOutputStream();
 			ProtocolV1.writePktLine(out, "version 2");
 			ProtocolV1.writePktLine(out, "agent=aeonics-git/1.0");
-			ProtocolV1.writePktLine(out, "ls-refs");
+			ProtocolV1.writePktLine(out, "ls-refs=unborn");
 			ProtocolV1.writePktLine(out, "fetch=shallow");
 			ProtocolV1.writePktLine(out, "object-format=sha1");
 			ProtocolV1.writeFlush(out);
@@ -83,7 +85,7 @@ public class ProtocolV2
 			try { len = Integer.parseInt(body.substring(i, i + 4), 16); }
 			catch (NumberFormatException e) { return null; }
 
-			if( len == 0 || len == 1 ) break; // flush (0000) or delimiter (0001) — end of capability section
+			if( len == 0 || len == 1 ) break; // flush (0000) or delimiter (0001) - end of capability section
 			if( i + len > body.length() ) return null;
 
 			String line = body.substring(i + 4, i + len).trim();
@@ -101,8 +103,8 @@ public class ProtocolV2
 	 * the {@code 0001} delimiter (or start of body if no delimiter is present).
 	 * <p>
 	 * Phase 1: skip pkt-lines until a {@code 0001} delimiter or {@code 0000} flush
-	 * is encountered — these are the command/capability lines.
-	 * Phase 2: collect pkt-line payloads until the next {@code 0000} flush — these
+	 * is encountered - these are the command/capability lines.
+	 * Phase 2: collect pkt-line payloads until the next {@code 0000} flush - these
 	 * are the command argument lines.
 	 *
 	 * @param body    the request body decoded as UTF-8
@@ -125,7 +127,7 @@ public class ProtocolV2
 			catch (NumberFormatException e) { throw new HttpException(400, "Corrupted or invalid " + context + " request header"); }
 
 			if( len == 1 ) { i += 4; break; } // delimiter packet 0001
-			if( len == 0 ) { i += 4; break; } // flush without delimiter — treat as end of section
+			if( len == 0 ) { i += 4; break; } // flush without delimiter - treat as end of section
 			if( i + len > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " request length");
 			i += len; // skip command/capability lines
 		}
@@ -139,7 +141,7 @@ public class ProtocolV2
 			try { len = Integer.parseInt(body.substring(i, i + 4), 16); }
 			catch (NumberFormatException e) { throw new HttpException(400, "Corrupted or invalid " + context + " request args"); }
 
-			if( len == 0 ) { i += 4; break; } // flush packet — end of args
+			if( len == 0 ) { i += 4; break; } // flush packet - end of args
 			if( len == 1 ) { i += 4; break; } // delimiter (unexpected here, but tolerate)
 			if( i + len > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " arg length");
 
@@ -155,9 +157,9 @@ public class ProtocolV2
 	 * <p>
 	 * The request body format is:
 	 * <ol>
-	 *   <li>pkt-lines until {@code 0001} (delimiter) — command and client
+	 *   <li>pkt-lines until {@code 0001} (delimiter) - command and client
 	 *       capabilities, skipped</li>
-	 *   <li>pkt-lines until {@code 0000} (flush) — command arguments:
+	 *   <li>pkt-lines until {@code 0000} (flush) - command arguments:
 	 *       {@code symrefs}, {@code peel}, and {@code ref-prefix &lt;value&gt;}</li>
 	 * </ol>
 	 *
@@ -184,6 +186,17 @@ public class ProtocolV2
 	}
 
 	/**
+	 * Tells whether a protocol v2 ls-refs request asks for HEAD even when it points to an unborn branch.
+	 *
+	 * @param body the request body decoded as UTF-8
+	 * @return true if the request has the {@code unborn} argument
+	 */
+	public static boolean decodeLsRefsUnborn(String body)
+	{
+		return parseArgLines(body, "ls-refs").contains("unborn");
+	}
+
+	/**
 	 * Encodes a protocol v2 ls-refs response.
 	 * <p>
 	 * For each ref in {@code refs}, this method applies the following rules:
@@ -206,6 +219,24 @@ public class ProtocolV2
 	 * @return the full pkt-line encoded ls-refs response
 	 */
 	public static byte[] encodeLsRefsResponse(Map<String, String> refs, boolean symrefs, boolean peel, List<String> prefixes, String headBranch)
+	{
+		return encodeLsRefsResponse(refs, symrefs, peel, prefixes, headBranch, false);
+	}
+
+	/**
+	 * Encodes a protocol v2 ls-refs response, including an {@code unborn HEAD} line when HEAD points to a
+	 * branch without commits and the client asked for it, so that a clone of an empty repository checks out
+	 * that branch.
+	 *
+	 * @param refs       the refs to advertise (ref name -> SHA hex)
+	 * @param symrefs    whether to include symref targets
+	 * @param peel       whether to include peeled tags (currently unused, reserved)
+	 * @param prefixes   the ref prefixes the client requested
+	 * @param headBranch the branch HEAD currently points to (e.g. {@code "main"})
+	 * @param unborn     whether the client asked for HEAD when it points to an unborn branch
+	 * @return the full pkt-line encoded ls-refs response
+	 */
+	public static byte[] encodeLsRefsResponse(Map<String, String> refs, boolean symrefs, boolean peel, List<String> prefixes, String headBranch, boolean unborn)
 	{
 		try
 		{
@@ -239,6 +270,9 @@ public class ProtocolV2
 				ProtocolV1.writePktLine(out, line.toString());
 			}
 
+			if( unborn && headPrefixAllowed && !refs.containsKey("HEAD") && headBranch != null && !headBranch.isEmpty() )
+				ProtocolV1.writePktLine(out, "unborn HEAD" + (symrefs ? " symref-target:refs/heads/" + headBranch : ""));
+
 			ProtocolV1.writeFlush(out);
 			return out.toByteArray();
 		}
@@ -253,9 +287,9 @@ public class ProtocolV2
 	 * <p>
 	 * The request body format is:
 	 * <ol>
-	 *   <li>pkt-lines until {@code 0001} (delimiter) — command and client
+	 *   <li>pkt-lines until {@code 0001} (delimiter) - command and client
 	 *       capabilities, skipped</li>
-	 *   <li>pkt-lines until {@code 0000} (flush) — command arguments:
+	 *   <li>pkt-lines until {@code 0000} (flush) - command arguments:
 	 *       {@code want &lt;sha&gt;}, {@code have &lt;sha&gt;}, {@code done},
 	 *       and capability flags such as {@code thin-pack}, {@code ofs-delta},
 	 *       {@code no-progress}</li>
@@ -299,10 +333,39 @@ public class ProtocolV2
 	}
 
 	/**
+	 * Extracts the shallow arguments from the flags of a decoded fetch request.
+	 *
+	 * @param flags the fetch request flags, as returned by {@link #decodeFetchRequest(String)}
+	 * @return the shallow boundaries declared by the client and the requested depth (0 if none)
+	 * @throws HttpException if the client requests a deepen mode other than a depth
+	 */
+	public static Tuple<Set<String>, Integer> decodeFetchShallow(Set<String> flags)
+	{
+		Set<String> shallows = new LinkedHashSet<>();
+		int depth = 0;
+
+		for( String line : flags )
+		{
+			if( line.startsWith("shallow ") )
+				shallows.add(line.substring(8).trim());
+			else if( line.startsWith("deepen ") )
+			{
+				try { depth = Integer.parseInt(line.substring(7).trim()); }
+				catch(NumberFormatException e) { throw new HttpException(400, "Invalid deepen line"); }
+				if( depth <= 0 ) throw new HttpException(400, "Invalid deepen line");
+			}
+			else if( line.startsWith("deepen-") )
+				throw new HttpException(400, "Unsupported shallow request: " + line);
+		}
+
+		return Tuple.of(shallows, depth);
+	}
+
+	/**
 	 * Encodes a protocol v2 fetch response.
 	 * <p>
 	 * When {@code done} is {@code false} (incremental negotiation phase), only the
-	 * acknowledgments section is written — no packfile is included. When {@code done}
+	 * acknowledgments section is written - no packfile is included. When {@code done}
 	 * is {@code true}, a complete packfile wrapped in side-band-64k is written.
 	 * <p>
 	 * Packfile format: {@code PACK} signature + version 2 (int) + object count (int)
@@ -318,6 +381,23 @@ public class ProtocolV2
 	 * @return the full protocol v2 fetch response bytes
 	 */
 	public static byte[] encodeFetchResponse(Tuple<String, List<Tuple<String, byte[]>>> result, boolean done, boolean noProgress)
+	{
+		return encodeFetchResponse(result, done, noProgress, Collections.emptySet());
+	}
+
+	/**
+	 * Encodes a protocol v2 fetch response. When a packfile is sent, it is preceded by a shallow-info section
+	 * listing the boundary commits the client must record as shallow, if any.
+	 *
+	 * @param result     the pull result: {@code result.a} is the ACK sha or
+	 *                   {@code null}, {@code result.b} is the list of
+	 *                   (type, content) object pairs
+	 * @param done       whether the client sent {@code done} (packfile expected)
+	 * @param noProgress whether to suppress progress output (currently unused)
+	 * @param shallow    the boundary commits among the sent commits
+	 * @return the full protocol v2 fetch response bytes
+	 */
+	public static byte[] encodeFetchResponse(Tuple<String, List<Tuple<String, byte[]>>> result, boolean done, boolean noProgress, Set<String> shallow)
 	{
 		try
 		{
@@ -339,6 +419,13 @@ public class ProtocolV2
 			}
 
 			// --- Done: build and send packfile ---
+			if( !shallow.isEmpty() )
+			{
+				ProtocolV1.writePktLine(out, "shallow-info");
+				for( String sha : new TreeSet<>(shallow) )
+					ProtocolV1.writePktLine(out, "shallow " + sha);
+				out.write("0001".getBytes(StandardCharsets.US_ASCII)); // delimiter between sections
+			}
 			ProtocolV1.writePktLine(out, "packfile");
 			return ProtocolV1.encodePackResponse(out.toByteArray(), objects);
 		}

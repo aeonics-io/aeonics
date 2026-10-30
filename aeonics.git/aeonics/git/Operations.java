@@ -1,8 +1,11 @@
 package aeonics.git;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -11,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 
 import aeonics.entity.Storage;
+import aeonics.util.Tuples.Triple;
 import aeonics.util.Tuples.Tuple;
 
 /**
@@ -157,10 +161,59 @@ public class Operations
 				}
 			}
 
-			// Write all objects
-			Set<String> written = new HashSet<>();
+			// Connectivity pass: the client assumes this repository holds the complete history of the refs it
+			// advertised, which is no longer true past a shallow boundary. Stored trees are always complete,
+			// so only the received objects need to be checked. Commit parents may be missing (shallow pusher).
+			Map<String, Tuple<String, byte[]>> received = new HashMap<>();
 			for( Tuple<String, byte[]> obj : objects )
-				written.add(Bare.object(store, root, obj.a, obj.b));
+				received.put(hash(obj.a, obj.b), obj);
+			for( Tuple<String, byte[]> obj : received.values() )
+			{
+				List<String> references = new ArrayList<>();
+				if( "commit".equals(obj.a) ) references.add(Bare.parseCommitHeaders(obj.b).a);
+				else if( "tag".equals(obj.a) ) references.add(tagTarget(obj.b));
+				else if( "tree".equals(obj.a) )
+					for( Bare.TreeEntry entry : Bare.decodeTree(obj.b) )
+						if( !entry.mode.equals("160000") ) references.add(entry.sha); // submodule commits are not stored
+
+				for( String sha : references )
+					if( sha == null || (!received.containsKey(sha) && !store.containsEntry(Bare.sha2path(root, sha))) )
+						throw new IllegalStateException("Missing object " + sha + ": this push depends on history that is no longer "
+							+ "available on the server. Rebase your changes onto the current branch and push again.");
+			}
+
+			// Refuse to update a ref to an unknown object, before any ref is written so that the push stays atomic
+			for( Tuple<String, String> update : refs.values() )
+			{
+				String newSha = update.b;
+				if( "0000000000000000000000000000000000000000".equals(newSha) ) continue;
+				if( !received.containsKey(newSha) && !store.containsEntry(Bare.sha2path(root, newSha)) )
+					throw new IllegalArgumentException("Missing object: " + newSha);
+			}
+
+			// Write all objects
+			Map<String, List<String>> commits = new HashMap<>();
+			for( Tuple<String, byte[]> obj : objects )
+			{
+				String sha = Bare.object(store, root, obj.a, obj.b);
+				if( "commit".equals(obj.a) ) commits.put(sha, Bare.parseCommitHeaders(obj.b).b);
+			}
+
+			// A commit whose parent is not stored comes from a shallow pusher: it becomes a shallow boundary
+			Set<String> boundary = Bare.shallow(store, root);
+			boolean shallow = false;
+			for( Map.Entry<String, List<String>> commit : commits.entrySet() )
+			{
+				for( String parent : commit.getValue() )
+				{
+					if( !store.containsEntry(Bare.sha2path(root, parent)) )
+					{
+						shallow |= boundary.add(commit.getKey());
+						break;
+					}
+				}
+			}
+			if( shallow ) Bare.shallow(store, root, boundary);
 
 			// Apply ref updates
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
@@ -175,90 +228,91 @@ public class Operations
 					continue;
 				}
 
-				// Refuse to update to unknown object
-				if( !written.contains(newSha) && !store.containsEntry(Bare.sha2path(root, newSha)))
-					throw new IllegalArgumentException("Missing object: " + newSha);
-
 				store.put(path, newSha);
 			}
 		}
 	}
 
 	/**
-	 * Flattens a bare Git repository to a single parentless commit containing the current HEAD tree.
-	 * All history is discarded. Existing clones will need to re-clone after this operation.
+	 * Removes the history older than the given depth from every branch and tag. Retained commits keep their sha,
+	 * so existing clones and other copies of the repository stay compatible. The retained commits at the cut
+	 * become shallow boundaries. Objects that are not reachable from any ref are removed as well.
 	 *
-	 * <p>The operation copies reachable objects to a temporary storage location, deletes the
-	 * repository, then restores only the necessary objects and creates a fresh commit.</p>
+	 * <p>The shallow file is written before any object is removed, so an interrupted prune leaves a consistent
+	 * repository and can simply be run again.</p>
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
-	 * @param tmp a temporary storage root (must be outside of {@code root})
+	 * @param depth the number of commits to keep from each ref (1 keeps only the commits the refs point to),
+	 * or 0 to keep the complete history and only remove unreachable objects
+	 * @return the number of objects removed
 	 */
-	public static void flatten(Storage.Type store, String root, String tmp)
+	public static int prune(Storage.Type store, String root, int depth)
 	{
-		root = Storage.normalize(root);
-		tmp = Storage.normalize(tmp);
-		if( tmp.startsWith(root + "/") || root.startsWith(tmp + "/") || tmp.equals(root) )
-			throw new IllegalArgumentException("Temporary path must not overlap with repository root");
+		if( depth < 0 ) throw new IllegalArgumentException("Invalid depth: " + depth);
+		String base = Storage.normalize(root);
 
 		synchronized( store )
 		{
-			// Resolve HEAD branch and current tree
-			String head = store.getString(root + "/HEAD");
-			if( head == null || !head.startsWith("ref: ") )
-				throw new IllegalStateException("HEAD is not a symbolic ref: " + head);
-			String branch = Git.headBranch(head);
+			Set<String> previous = Bare.shallow(store, base);
+			Set<String> boundary = new HashSet<>();
+			Set<String> keep = new HashSet<>();
+			Map<String, Integer> distance = new HashMap<>();
+			Deque<String> queue = new ArrayDeque<>();
 
-			String treeSha = Bare.latestTree(store, root, branch);
-			if( treeSha == null )
-				throw new IllegalStateException("No tree found at HEAD");
-
-			// Collect all reachable object SHAs from the current tree
-			Set<String> reachable = new HashSet<>();
-			reachable.add(treeSha);
-			Map<String, String> entries = Bare.listRecursive(store, root, treeSha, null);
-			reachable.addAll(entries.values());
-
-			// Copy reachable objects to temporary location
-			for( String sha : reachable )
+			// every ref is a tip at distance 0, tags are peeled down to what they point to
+			for( String file : store.list(base + "/refs/") )
 			{
-				byte[] raw = store.get(Bare.sha2path(root, sha));
-				if( raw == null )
-					throw new IllegalStateException("Missing object during reset: " + sha);
-				store.put(Bare.sha2path(tmp, sha), raw);
+				String sha = store.getString(file).trim();
+				while( sha != null && sha.matches("[a-f0-9]{40}") )
+				{
+					Tuple<String, byte[]> object = Bare.object(store, base, sha);
+					if( object == null ) break;
+
+					if( "tag".equals(object.a) ) { keep.add(sha); sha = tagTarget(object.b); continue; }
+					if( "commit".equals(object.a) && distance.putIfAbsent(sha, 0) == null ) queue.add(sha);
+					else if( "tree".equals(object.a) ) collectTree(store, base, sha, keep);
+					else if( "blob".equals(object.a) ) keep.add(sha);
+					break;
+				}
 			}
 
-			try
+			// breadth first so that each commit is reached at its shortest distance from a tip
+			while( !queue.isEmpty() )
 			{
-				// Delete entire repository
-				store.remove(root);
+				String sha = queue.poll();
+				int d = distance.get(sha);
+				Tuple<String, List<String>> headers = Bare.parseCommitHeaders(Bare.object(store, base, sha).b);
+				keep.add(sha);
+				collectTree(store, base, headers.a, keep);
 
-				// Restore objects from temporary location
-				for( String sha : reachable )
+				if( headers.b.isEmpty() ) continue;
+				// a missing parent can only come from a shallow push, the commit is then a boundary as well
+				if( previous.contains(sha) || (depth > 0 && d >= depth - 1)
+					|| headers.b.stream().anyMatch(parent -> !store.containsEntry(Bare.sha2path(base, parent))) )
 				{
-					byte[] raw = store.get(Bare.sha2path(tmp, sha));
-					if( raw == null )
-						throw new IllegalStateException("Missing object in temporary store: " + sha);
-					store.put(Bare.sha2path(root, sha), raw);
+					boundary.add(sha);
+					continue;
 				}
 
-				// Recreate repository structure
-				store.put(root + "/HEAD", "ref: refs/heads/" + branch + "\n");
-				store.put(root + "/config", "[core]\n"
-					+ "\trepositoryformatversion = 0\n"
-					+ "\tfilemode = true\n"
-					+ "\tbare = true\n");
-				store.put(root + "/refs/heads/" + branch, "0000000000000000000000000000000000000000");
+				for( String parent : headers.b )
+					if( distance.putIfAbsent(parent, d + 1) == null ) queue.add(parent);
+			}
 
-				// Create new parentless commit with the existing tree
-				Bare.commit(store, root, treeSha, null, "Repository compacted", branch);
-			}
-			finally
+			Bare.shallow(store, base, boundary);
+
+			int removed = 0;
+			String objects = base + "/objects/";
+			for( String file : new ArrayList<>(store.list(objects)) )
 			{
-				// Clean up temporary location
-				store.remove(tmp);
+				String sha = file.substring(objects.length()).replace("/", "");
+				if( sha.matches("[a-f0-9]{40}") && !keep.contains(sha) )
+				{
+					store.remove(file);
+					removed++;
+				}
 			}
+			return removed;
 		}
 	}
 
@@ -289,6 +343,32 @@ public class Operations
 	 */
 	public static Tuple<String, List<Tuple<String, byte[]>>> pull(Storage.Type store, String root, Set<String> wants, Set<String> haves)
 	{
+		Triple<String, List<Tuple<String, byte[]>>, Set<String>> result = pull(store, root, wants, haves, Collections.emptySet(), 0);
+		return Tuple.of(result.a, result.b);
+	}
+
+	/**
+	 * Computes the objects to send for a fetch, honoring the shallow boundaries of the repository and
+	 * an optional depth requested by the client. The history walk stops at the boundaries, so the parents
+	 * of a boundary commit are never sent.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param wants the commits requested by the client
+	 * @param haves the commits the client already holds
+	 * @param shallows the shallow boundaries the client declares for its own history
+	 * @param depth the number of commits requested from each want, or 0 for the complete history
+	 * @return the sha of the matched "haves" (can be null), the objects to send, and the boundary commits
+	 * among the sent commits that the client must record as shallow
+	 * @throws IllegalArgumentException if a sha is invalid, or if a client with its own shallow boundaries
+	 * requests a depth (deepening a shallow clone is not supported)
+	 */
+	public static Triple<String, List<Tuple<String, byte[]>>, Set<String>> pull(Storage.Type store, String root, Set<String> wants, Set<String> haves, Set<String> shallows, int depth)
+	{
+		if( depth < 0 ) throw new IllegalArgumentException("Invalid depth: " + depth);
+		for( String s : shallows )
+			if( !s.matches("[a-f0-9]{40}") )
+				throw new IllegalArgumentException("Invalid SHA: " + s);
 		for( String s : wants )
 			if( !s.matches("[a-f0-9]{40}") )
 				throw new IllegalArgumentException("Invalid SHA: " + s);
@@ -301,6 +381,16 @@ public class Operations
 		String ack = null;
 		synchronized (store)
 		{
+			Set<String> boundary = Bare.shallow(store, root);
+			if( depth > 0 )
+			{
+				boundary.addAll(cut(store, root, wants, boundary, depth));
+				// over stateless http the client repeats the boundaries of the previous round,
+				// any other boundary of its own would have to be deepened
+				if( !boundary.containsAll(shallows) )
+					throw new IllegalArgumentException("Deepening a shallow clone is not supported");
+			}
+
 			// retain only haves that point to commits
 			haves.removeIf((sha) -> {
 				Tuple<String, byte[]> object = Bare.object(store, root, sha);
@@ -363,7 +453,9 @@ public class Operations
 
 						Tuple<String, List<String>> h = Bare.parseCommitHeaders(object.b);
 						if( h.a != null ) work.push(h.a);
-						for( String p : h.b ) work.push(p);
+						// the history stops at the shallow boundary
+						if( !boundary.contains(sha) )
+							for( String p : h.b ) work.push(p);
 						break;
 					}
 					case "tree":
@@ -392,9 +484,93 @@ public class Operations
 				// add to the result
 				delta.put(sha, object);
 			}
+
+			boundary.retainAll(delta.keySet());
+			return Triple.of(ack, new ArrayList<>(delta.values()), boundary);
+		}
+	}
+
+	/**
+	 * Computes the commits at which a history of the requested depth is cut. Each want counts as depth 1.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param wants the commits (or tags) requested by the client
+	 * @param boundary the existing shallow boundaries, which have no parents to follow
+	 * @param depth the number of commits to keep from each want
+	 * @return the commits at the requested depth that have parents
+	 */
+	private static Set<String> cut(Storage.Type store, String root, Set<String> wants, Set<String> boundary, int depth)
+	{
+		Set<String> cut = new HashSet<>();
+		Map<String, Integer> distance = new HashMap<>();
+		Deque<String> queue = new ArrayDeque<>();
+
+		for( String want : wants )
+		{
+			String sha = want;
+			Tuple<String, byte[]> object = Bare.object(store, root, sha);
+			while( object != null && "tag".equals(object.a) )
+			{
+				sha = tagTarget(object.b);
+				object = sha == null ? null : Bare.object(store, root, sha);
+			}
+			if( object != null && "commit".equals(object.a) && distance.putIfAbsent(sha, 0) == null )
+				queue.add(sha);
 		}
 
-		return Tuple.of(ack, new ArrayList<>(delta.values()));
+		// breadth first so that each commit is reached at its shortest distance from a want
+		while( !queue.isEmpty() )
+		{
+			String sha = queue.poll();
+			int d = distance.get(sha);
+			if( boundary.contains(sha) ) continue;
+
+			List<String> parents = Bare.parseCommitHeaders(Bare.object(store, root, sha).b).b;
+			if( parents.isEmpty() ) continue;
+			if( d >= depth - 1 ) { cut.add(sha); continue; }
+
+			for( String parent : parents )
+				if( distance.putIfAbsent(parent, d + 1) == null && store.containsEntry(Bare.sha2path(root, parent)) )
+					queue.add(parent);
+		}
+
+		return cut;
+	}
+
+	/**
+	 * Computes the sha of a Git object without storing it.
+	 *
+	 * @param type the Git object type
+	 * @param content the unwrapped object content
+	 * @return the object sha
+	 */
+	private static String hash(String type, byte[] content)
+	{
+		try
+		{
+			MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+			sha1.update((type + " " + content.length + "\0").getBytes(StandardCharsets.UTF_8));
+			return Bare.sha2hex(sha1.digest(content));
+		}
+		catch(NoSuchAlgorithmException e)
+		{
+			throw new RuntimeException("SHA-1 not available", e);
+		}
+	}
+
+	/**
+	 * Returns the sha of the object a tag points to.
+	 *
+	 * @param tag the unwrapped tag object content
+	 * @return the target sha, or null if the tag is malformed
+	 */
+	private static String tagTarget(byte[] tag)
+	{
+		for( String line : new String(tag, StandardCharsets.ISO_8859_1).split("\\n") )
+			if( line.startsWith("object ") && line.length() >= 47 )
+				return line.substring(7, 47);
+		return null;
 	}
 
 	/**

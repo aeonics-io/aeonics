@@ -144,7 +144,9 @@ public class GitEndpoints
 					else
 					{
 						Map<String, String> refs = Operations.refs(store, repoRoot);
-						pack = ProtocolV1.encodeRefsResponse(data.asString("service"), refs);
+						String head = store.getString(repoRoot + "/HEAD");
+						String headBranch = head != null && head.startsWith("ref: refs/heads/") ? Git.headBranch(head) : null;
+						pack = ProtocolV1.encodeRefsResponse(data.asString("service"), refs, Bare.shallow(store, repoRoot), headBranch);
 					}
 
 					return Data.map()
@@ -218,7 +220,7 @@ public class GitEndpoints
 									throw new HttpException(400, "Repository HEAD is not a valid symbolic ref");
 								String headBranch = head.substring("ref: refs/heads/".length()).trim();
 
-								pack = ProtocolV2.encodeLsRefsResponse(refs, symrefs, peelArg, prefixes, headBranch);
+								pack = ProtocolV2.encodeLsRefsResponse(refs, symrefs, peelArg, prefixes, headBranch, ProtocolV2.decodeLsRefsUnborn(upload));
 							}
 							else if( "fetch".equals(command) )
 							{
@@ -228,14 +230,17 @@ public class GitEndpoints
 								Set<String> haves = fetchArgs.a.b;
 								boolean done = fetchArgs.b.a;
 								boolean noProgress = fetchArgs.b.b.contains("no-progress");
+								Tuple<Set<String>, Integer> shallow = ProtocolV2.decodeFetchShallow(fetchArgs.b.b);
 
-								Tuple<String, List<Tuple<String, byte[]>>> objects = Operations.pull(
+								Triple<String, List<Tuple<String, byte[]>>, Set<String>> objects = Operations.pull(
 									store,
 									repoRoot,
 									wants,
-									haves);
+									haves,
+									shallow.a,
+									shallow.b);
 
-								pack = ProtocolV2.encodeFetchResponse(objects, done, noProgress);
+								pack = ProtocolV2.encodeFetchResponse(Tuple.of(objects.a, objects.b), done, noProgress, objects.c);
 							}
 							else
 							{
@@ -245,14 +250,19 @@ public class GitEndpoints
 						else
 						{
 							Tuple<Set<String>, Set<String>> list = ProtocolV1.decodeUploadRequest(upload);
+							Triple<Set<String>, Integer, Boolean> shallow = ProtocolV1.decodeUploadShallow(upload);
+							boolean haves = !list.b.isEmpty();
 
-							Tuple<String, List<Tuple<String, byte[]>>> objects = Operations.pull(
+							Triple<String, List<Tuple<String, byte[]>>, Set<String>> objects = Operations.pull(
 								store,
 								repoRoot,
 								list.a,
-								list.b);
+								list.b,
+								shallow.a,
+								shallow.b);
 
-							pack = ProtocolV1.encodeUploadResponse(objects);
+							// the shallow section is only expected when the client requested a depth
+							pack = ProtocolV1.encodeUploadResponse(Tuple.of(objects.a, objects.b), shallow.b > 0 ? objects.c : null, shallow.c, haves);
 						}
 					}
 					catch(Exception e)

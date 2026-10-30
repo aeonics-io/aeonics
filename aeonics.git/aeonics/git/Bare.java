@@ -32,12 +32,12 @@ import aeonics.util.Tuples.Tuple;
 /**
  * A bare repository contains no working directory and consists only of Git's internal data:
  * <ul>
- *   <li><b>HEAD</b> — points to the default branch (e.g. {@code refs/heads/main}). This is static and never changes.</li>
- *   <li><b>objects/</b> — stores all Git objects: blobs (files), trees (directories), and commits.</li>
- *   <li><b>refs/</b> — contains named references to objects:
+ *   <li><b>HEAD</b> - points to the default branch (e.g. {@code refs/heads/main}). This is static and never changes.</li>
+ *   <li><b>objects/</b> - stores all Git objects: blobs (files), trees (directories), and commits.</li>
+ *   <li><b>refs/</b> - contains named references to objects:
  *	 <ul>
- *	   <li>{@code refs/heads/} — branches (points to a commit object)</li>
- *	   <li>{@code refs/tags/} — tags (points to a tag or commit object)</li>
+ *	   <li>{@code refs/heads/} - branches (points to a commit object)</li>
+ *	   <li>{@code refs/tags/} - tags (points to a tag or commit object)</li>
  *	 </ul>
  *   </li>
  * </ul>
@@ -702,6 +702,48 @@ public class Bare
 
 			store.put(root + "/refs/heads/" + branch, commitSha);
 		}
+	}
+
+	/**
+	 * Returns the shallow boundary commits of the repository. A boundary commit is stored but its parents
+	 * are not, so history walks must treat it as a root commit.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @return the boundary commit shas, empty if the repository has its complete history
+	 */
+	public static Set<String> shallow(Storage.Type store, String root)
+	{
+		Set<String> commits = new HashSet<>();
+		String content = store.getString(root + "/shallow");
+		if( content == null ) return commits;
+
+		for( String line : content.split("\n") )
+		{
+			line = line.trim();
+			if( line.matches("[a-f0-9]{40}") ) commits.add(line);
+		}
+		return commits;
+	}
+
+	/**
+	 * Replaces the shallow boundary commits of the repository.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param commits the boundary commit shas, the shallow file is removed if empty
+	 */
+	static void shallow(Storage.Type store, String root, Set<String> commits)
+	{
+		if( commits.isEmpty() )
+		{
+			store.remove(root + "/shallow");
+			return;
+		}
+
+		StringBuilder content = new StringBuilder();
+		commits.stream().sorted().forEach(sha -> content.append(sha).append('\n'));
+		store.put(root + "/shallow", content.toString());
 	}
 
 	/**
@@ -1462,6 +1504,9 @@ public class Bare
 		String sha = latestCommit(store, root, ref);
 		if( sha == null ) throw new IllegalArgumentException("Invalid ref: " + ref);
 
+		// history ends at the shallow boundary, the parents of those commits are not stored
+		Set<String> boundary = shallow(store, root);
+
 		stack.push(sha);
 
 		while( !stack.isEmpty() )
@@ -1480,7 +1525,9 @@ public class Bare
 
 			// if no parent, it's the root commit
 			String parentTree = null;
-			if( !parents.isEmpty() )
+			if( boundary.contains(sha) )
+				parents = Collections.emptyList();
+			else if( !parents.isEmpty() )
 			{
 				// get the parent tree to compare against
 				Tuple<String, byte[]> parentCommit = object(store, root, parents.get(0));

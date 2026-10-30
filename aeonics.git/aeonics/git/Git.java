@@ -12,7 +12,7 @@ public class Git
 	 */
 	public static String headBranch(String head)
 	{
-		// "ref: refs/heads/<branch>\n" — skip past "refs/heads/" (16 chars after "ref: ")
+		// "ref: refs/heads/<branch>\n" - skip past "refs/heads/" (16 chars after "ref: ")
 		return head.substring(16).trim();
 	}
 }
