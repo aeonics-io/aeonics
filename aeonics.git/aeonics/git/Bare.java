@@ -1369,8 +1369,9 @@ public class Bare
 	 */
 	public static Set<Triple<String, byte[], byte[]>> affectedFiles(Storage.Type store, String root, String base, String head)
 	{
-		String newTree = commitTree(store, root, head);
-		String oldTree = commitTree(store, root, base);
+		// A zero sha base is a ref creation (everything is new), a zero sha head is a ref deletion (everything is removed)
+		String newTree = (head == null || "0000000000000000000000000000000000000000".equals(head)) ? null : commitTree(store, root, head);
+		String oldTree = (base == null || "0000000000000000000000000000000000000000".equals(base)) ? null : commitTree(store, root, base);
 		return diffTrees(store, root, newTree, oldTree, "");
 	}
 
@@ -1406,7 +1407,7 @@ public class Bare
 	{
 		if( prefix == null || prefix.isBlank() ) prefix = "";
 
-		Map<String, String> newEntries = listRecursive(store, root, newTreeSha, prefix);
+		Map<String, String> newEntries = (newTreeSha == null ? Collections.emptyMap() : listRecursive(store, root, newTreeSha, prefix));
 		Map<String, String> oldEntries = (oldTreeSha == null ? Collections.emptyMap() : listRecursive(store, root, oldTreeSha, prefix));
 
 		Set<Triple<String, byte[], byte[]>> diff = new HashSet<>();

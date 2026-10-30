@@ -64,14 +64,21 @@ public class Operations
 			Map<String, String> refs = new HashMap<>();
 			path = Storage.normalize(path);
 
+			// Unborn refs (zero sha) are not advertised, an empty repository has no refs
 			for( String file : store.list(path + "/refs/") )
-				refs.put(file.substring(path.length()+1), store.getString(file).trim());
+			{
+				String sha = store.getString(file).trim();
+				if( !"0000000000000000000000000000000000000000".equals(sha) )
+					refs.put(file.substring(path.length()+1), sha);
+			}
 
 			String head = store.getString(path + "/HEAD");
 			if( head == null || !head.startsWith("ref: "))
 				throw new IllegalStateException("HEAD is not a symbolic ref: " + head);
 
-			refs.put("HEAD", store.getString(path + "/refs/heads/" + Git.headBranch(head)).trim());
+			String headSha = refs.get("refs/heads/" + Git.headBranch(head));
+			if( headSha != null )
+				refs.put("HEAD", headSha);
 
 			return refs;
 		}
@@ -107,12 +114,12 @@ public class Operations
 					throw new IllegalArgumentException("Invalid SHA: " + newSha);
 
 				String path = root + "/" + ref;
-				if( store.containsEntry(path) )
-				{
-					String current = store.getString(path).trim();
-					if( !current.equals(oldSha) )
-						throw new IllegalStateException("Version mismatch. Pull for updates first");
-				}
+				String current = store.containsEntry(path) ? store.getString(path).trim() : "0000000000000000000000000000000000000000";
+				if( !current.equals(oldSha) )
+					throw new IllegalStateException("Version mismatch. Pull for updates first");
+
+				// Creation of a new or unborn ref: there is no previous history to descend from
+				if( "0000000000000000000000000000000000000000".equals(oldSha) ) continue;
 
 				if( !Bare.isAncestor(store, root, oldSha, newSha, objects) )
 					throw new IllegalStateException("Non-fast-forward update is not allowed for ref: " + ref + ". Previous sha: " + oldSha + " Next sha: " + newSha);
