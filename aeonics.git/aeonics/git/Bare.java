@@ -216,13 +216,8 @@ public class Bare
 	public static String latestCommit(Storage.Type store, String root, String ref)
 	{
 		root = Storage.normalize(root);
-		if( ref == null || ref.isBlank() )
-		{
-			String head = store.getString(root + "/HEAD");
-			if( head == null || !head.startsWith("ref: "))
-				throw new IllegalStateException("HEAD is not a symbolic ref: " + head);
-			ref = Git.headBranch(head);
-		}
+		if( ref == null || ref.isBlank() ) ref = Git.headBranch(store.getString(root + "/HEAD"));
+		else Git.refName(ref);
 
 		String sha = store.getString(root + "/refs/heads/" + ref);
 		if( sha == null ) sha = store.getString(root + "/refs/tags/" + ref);
@@ -230,25 +225,25 @@ public class Bare
 		if( sha.length() != 40 || !StringUtils.isHexa(sha) ) throw new IllegalArgumentException("Invalid ref sha: " + sha);
 		if( sha.equals("0000000000000000000000000000000000000000") ) return null;
 
-		// find the first commit it points to
+		// find the first commit it points to, peeling annotated tags (a tag may point to another tag)
 		Tuple<String, byte[]> obj = object(store, root, sha);
 		if( obj == null ) throw new IllegalArgumentException("Git object not found: " + sha);
-		if( obj.a.equals("tag") )
+		while( obj.a.equals("tag") )
 		{
-			// resolve the tag object
 			String tag = new String(obj.b, StandardCharsets.ISO_8859_1);
-			boolean found = false;
+			String target = null;
 			for( String line : tag.split("\n") )
 			{
 				if( line.startsWith("object ") )
 				{
-					sha = line.substring(7).trim();
-					obj = object(store, root, sha);
-					found = true;
+					target = line.substring(7).trim();
 					break;
 				}
 			}
-			if( !found ) throw new IllegalArgumentException("Invalid tag object: " + sha);
+			if( target == null ) throw new IllegalArgumentException("Invalid tag object: " + sha);
+			sha = target;
+			obj = object(store, root, sha);
+			if( obj == null ) throw new IllegalArgumentException("Git object not found: " + sha);
 		}
 		if( !obj.a.equals("commit") )
 			throw new IllegalArgumentException("Ref does not point to a commit (found type: " + obj.a + ")");
@@ -477,6 +472,25 @@ public class Bare
 	}
 
 	/**
+	 * Refuses a new ref that would be both a file and a folder in the store: refs already exist below its name,
+	 * or one of its parent folders is already a ref (e.g. {@code feature} and {@code feature/foo}).
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param prefix the ref namespace, {@code "refs/heads/"} or {@code "refs/tags/"}
+	 * @param name the valid branch or tag name, without the namespace
+	 * @throws IllegalArgumentException if the ref conflicts with an existing ref
+	 */
+	static void refConflict(Storage.Type store, String root, String prefix, String name)
+	{
+		if( store.containsPath(root + "/" + prefix + name) )
+			throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with the refs below it");
+		for( int i = name.indexOf('/'); i > 0; i = name.indexOf('/', i + 1) )
+			if( store.containsEntry(root + "/" + prefix + name.substring(0, i)) )
+				throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with ref " + prefix + name.substring(0, i));
+	}
+
+	/**
 	 * Creates a new branch pointing to the head.
 	 *
 	 * @param store the storage backend
@@ -497,13 +511,14 @@ public class Bare
 	public static void createBranch(Storage.Type store, String root, String name, String ref)
 	{
 		root = Storage.normalize(root);
-		name = Storage.normalize(name);
+		Git.refName(name);
 		synchronized(store)
 		{
 			if( store.containsEntry(root + "/refs/heads/" + name) )
 				throw new IllegalArgumentException("Duplicate branch name");
 			if( store.containsEntry(root + "/refs/tags/" + name) )
 				throw new IllegalArgumentException("Tag already exists with this name. Branch name must be unique.");
+			refConflict(store, root, "refs/heads/", name);
 
 			String sha = latestCommit(store, root, ref);
 			if( sha == null ) sha = "0000000000000000000000000000000000000000";
@@ -532,13 +547,14 @@ public class Bare
 	public static void createTag(Storage.Type store, String root, String name, String ref)
 	{
 		root = Storage.normalize(root);
-		name = Storage.normalize(name);
+		Git.refName(name);
 		synchronized(store)
 		{
 			if( store.containsEntry(root + "/refs/tags/" + name) )
 				throw new IllegalArgumentException("Duplicate tag name");
 			if( store.containsEntry(root + "/refs/heads/" + name) )
 				throw new IllegalArgumentException("Branch already exists with this name. Tag name must be unique.");
+			refConflict(store, root, "refs/tags/", name);
 
 			String sha = latestCommit(store, root, ref);
 			if( sha == null ) throw new IllegalArgumentException("Nothing to tag. Commit something first.");
@@ -590,10 +606,12 @@ public class Bare
 	public static void removeBranch(Storage.Type store, String root, String name)
 	{
 		root = Storage.normalize(root);
-		name = Storage.normalize(name);
+		Git.refName(name);
 		synchronized(store)
 		{
-			store.remove(root + "/refs/heads/" + name);
+			// the removal is recursive: never remove a folder of refs
+			if( store.containsEntry(root + "/refs/heads/" + name) )
+				store.remove(root + "/refs/heads/" + name);
 		}
 	}
 
@@ -607,10 +625,12 @@ public class Bare
 	public static void removeTag(Storage.Type store, String root, String name)
 	{
 		root = Storage.normalize(root);
-		name = Storage.normalize(name);
+		Git.refName(name);
 		synchronized(store)
 		{
-			store.remove(root + "/refs/tags/" + name);
+			// the removal is recursive: never remove a folder of refs
+			if( store.containsEntry(root + "/refs/tags/" + name) )
+				store.remove(root + "/refs/tags/" + name);
 		}
 	}
 
@@ -659,7 +679,6 @@ public class Bare
 	public static void commit(Storage.Type store, String root, String treeSha, String author, String message, String branch)
 	{
 		root = Storage.normalize(root);
-		branch = Storage.normalize(branch);
 
 		// sanitize author
 		if( author != null ) author = author.trim();
@@ -697,12 +716,7 @@ public class Bare
 
 			// Update branch ref
 			if( branch == null || branch.isBlank() )
-			{
-				String head = store.getString(root + "/HEAD");
-				if( head == null || !head.startsWith("ref: "))
-					throw new IllegalStateException("HEAD is not a symbolic ref: " + head);
-				branch = Git.headBranch(head);
-			}
+				branch = Git.headBranch(store.getString(root + "/HEAD"));
 
 			store.put(root + "/refs/heads/" + branch, commitSha);
 		}

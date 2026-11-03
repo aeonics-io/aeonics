@@ -143,9 +143,14 @@ public class GitEndpoints
 					}
 					else
 					{
-						Map<String, String> refs = Operations.refs(store, repoRoot);
-						String head = store.getString(repoRoot + "/HEAD");
-						String headBranch = head != null && head.startsWith("ref: refs/heads/") ? Git.headBranch(head) : null;
+						Map<String, String> refs;
+						String headBranch;
+						try
+						{
+							refs = Operations.refs(store, repoRoot);
+							headBranch = Git.headBranch(store.getString(repoRoot + "/HEAD"));
+						}
+						catch(IllegalStateException e) { throw new HttpException(400, "Repository HEAD is not a valid symbolic ref"); }
 						pack = ProtocolV1.encodeRefsResponse(data.asString("service"), refs, Bare.shallow(store, repoRoot), headBranch);
 					}
 
@@ -214,11 +219,14 @@ public class GitEndpoints
 								boolean peelArg = args.b.a;
 								List<String> prefixes = args.b.b;
 
-								Map<String, String> refs = Operations.refs(store, repoRoot);
-								String head = store.getString(repoRoot + "/HEAD");
-								if( head == null || !head.startsWith("ref: refs/heads/") )
-									throw new HttpException(400, "Repository HEAD is not a valid symbolic ref");
-								String headBranch = head.substring("ref: refs/heads/".length()).trim();
+								Map<String, String> refs;
+								String headBranch;
+								try
+								{
+									refs = Operations.refs(store, repoRoot);
+									headBranch = Git.headBranch(store.getString(repoRoot + "/HEAD"));
+								}
+								catch(IllegalStateException e) { throw new HttpException(400, "Repository HEAD is not a valid symbolic ref"); }
 
 								pack = ProtocolV2.encodeLsRefsResponse(refs, symrefs, peelArg, prefixes, headBranch, ProtocolV2.decodeLsRefsUnborn(upload));
 							}
