@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import aeonics.http.HttpException;
+import aeonics.util.StringUtils;
 import aeonics.util.Tuples.Tuple;
 
 /**
@@ -81,12 +82,9 @@ public class ProtocolV2
 
 		while( i + 4 <= body.length() )
 		{
-			int len;
-			try { len = Integer.parseInt(body.substring(i, i + 4), 16); }
-			catch (NumberFormatException e) { return null; }
-
+			int len = pktLength(body, i);
+			if( len < 0 ) return null;
 			if( len == 0 || len == 1 ) break; // flush (0000) or delimiter (0001) - end of capability section
-			if( i + len > body.length() ) return null;
 
 			String line = body.substring(i + 4, i + len).trim();
 			i += len;
@@ -96,6 +94,29 @@ public class ProtocolV2
 		}
 
 		return null;
+	}
+
+	/**
+	 * Reads the pkt-line length at the given position.
+	 * <p>
+	 * The length is 4 ASCII hexadecimal digits. It is either {@code 0} (flush), {@code 1} (delimiter),
+	 * or the size of the whole line including those 4 digits: at least 4, and the line must fit in the body.
+	 *
+	 * @param body the request body decoded as UTF-8
+	 * @param i    the position of the length
+	 * @return the length, or {@code -1} if there is no valid pkt-line length at that position
+	 */
+	private static int pktLength(String body, int i)
+	{
+		if( i + 4 > body.length() ) return -1;
+
+		String hex = body.substring(i, i + 4);
+		if( !StringUtils.isHexa(hex) ) return -1;
+		int len = Integer.parseInt(hex, 16);
+
+		if( len == 0 || len == 1 ) return len;
+		if( len < 4 || i + len > body.length() ) return -1;
+		return len;
 	}
 
 	/**
@@ -120,30 +141,22 @@ public class ProtocolV2
 		// --- Phase 1: skip command + capabilities section (up to 0001 delimiter) ---
 		while( i < body.length() )
 		{
-			if( i + 4 > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " request header");
-
-			int len;
-			try { len = Integer.parseInt(body.substring(i, i + 4), 16); }
-			catch (NumberFormatException e) { throw new HttpException(400, "Corrupted or invalid " + context + " request header"); }
+			int len = pktLength(body, i);
+			if( len < 0 ) throw new HttpException(400, "Corrupted or invalid " + context + " request header");
 
 			if( len == 1 ) { i += 4; break; } // delimiter packet 0001
 			if( len == 0 ) { i += 4; break; } // flush without delimiter - treat as end of section
-			if( i + len > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " request length");
 			i += len; // skip command/capability lines
 		}
 
 		// --- Phase 2: collect argument lines (up to 0000 flush) ---
 		while( i < body.length() )
 		{
-			if( i + 4 > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " request args");
-
-			int len;
-			try { len = Integer.parseInt(body.substring(i, i + 4), 16); }
-			catch (NumberFormatException e) { throw new HttpException(400, "Corrupted or invalid " + context + " request args"); }
+			int len = pktLength(body, i);
+			if( len < 0 ) throw new HttpException(400, "Corrupted or invalid " + context + " request args");
 
 			if( len == 0 ) { i += 4; break; } // flush packet - end of args
 			if( len == 1 ) { i += 4; break; } // delimiter (unexpected here, but tolerate)
-			if( i + len > body.length() ) throw new HttpException(400, "Corrupted or invalid " + context + " arg length");
 
 			args.add(body.substring(i + 4, i + len).trim());
 			i += len;
