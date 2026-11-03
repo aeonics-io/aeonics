@@ -76,11 +76,7 @@ public class Operations
 					refs.put(file.substring(path.length()+1), sha);
 			}
 
-			String head = store.getString(path + "/HEAD");
-			if( head == null || !head.startsWith("ref: "))
-				throw new IllegalStateException("HEAD is not a symbolic ref: " + head);
-
-			String headSha = refs.get("refs/heads/" + Git.headBranch(head));
+			String headSha = refs.get("refs/heads/" + Git.headBranch(store.getString(path + "/HEAD")));
 			if( headSha != null )
 				refs.put("HEAD", headSha);
 
@@ -101,11 +97,16 @@ public class Operations
 		synchronized (store)
 		{
 			// Defensive pass: validate all ref updates before writing anything
+			List<String> written = new ArrayList<>();
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
 			{
-				String ref = Storage.normalize(entry.getKey());
-				if( !ref.matches("refs/(heads|tags)/[A-Za-z0-9._-]+") )
+				String ref = entry.getKey();
+				String prefix = null;
+				if( ref != null && ref.startsWith("refs/heads/") ) prefix = "refs/heads/";
+				else if( ref != null && ref.startsWith("refs/tags/") ) prefix = "refs/tags/";
+				if( prefix == null )
 					throw new IllegalArgumentException("Invalid ref name: " + ref);
+				String name = Git.refName(ref.substring(prefix.length()));
 
 				String oldSha = entry.getValue().a;
 				String newSha = entry.getValue().b;
@@ -116,6 +117,13 @@ public class Operations
 				// Validate new SHA format
 				if( !newSha.matches("[a-f0-9]{40}") )
 					throw new IllegalArgumentException("Invalid SHA: " + newSha);
+
+				// a ref cannot be both a file and a folder, neither in the store nor among the refs of this push
+				Bare.refConflict(store, root, prefix, name);
+				for( String other : written )
+					if( other.startsWith(ref + "/") || ref.startsWith(other + "/") )
+						throw new IllegalArgumentException("Ref " + ref + " conflicts with ref " + other);
+				written.add(ref);
 
 				String path = root + "/" + ref;
 				String current = store.containsEntry(path) ? store.getString(path).trim() : "0000000000000000000000000000000000000000";
@@ -218,13 +226,14 @@ public class Operations
 			// Apply ref updates
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
 			{
-				String ref = Storage.normalize(entry.getKey());
+				String ref = entry.getKey();
 				String newSha = entry.getValue().b;
 				String path = root + "/" + ref;
 
 				if( "0000000000000000000000000000000000000000".equals(newSha) )
 				{
-					store.remove(path);
+					// the removal is recursive: never remove a folder of refs
+					if( store.containsEntry(path) ) store.remove(path);
 					continue;
 				}
 
