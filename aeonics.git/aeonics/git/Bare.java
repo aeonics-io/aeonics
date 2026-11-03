@@ -669,9 +669,9 @@ public class Bare
 			author.indexOf('>') < 0  || author.indexOf('>') != author.lastIndexOf('>') ||
 			author.indexOf('>') < author.indexOf('<') ||  author.indexOf('>') != (author.length() - 1))
 			throw new IllegalStateException("Invalid commit author");
-		// a line break would inject a commit header line
+		// a line break would inject a commit header line: refuse every control character (C0, DEL and C1)
 		for( int i = 0; i < author.length(); i++ )
-			if( author.charAt(i) < 0x20 || author.charAt(i) == 0x7f )
+			if( Character.isISOControl(author.charAt(i)) )
 				throw new IllegalStateException("Invalid commit author");
 
 		synchronized(store)
