@@ -874,21 +874,28 @@ public class Bare
 	}
 
 	/**
-	 * Decodes the content of the binary tree format
+	 * Decodes the content of the binary tree format, with the {@code git fsck} checks on entry names and order: every
+	 * entry name is valid (see {@link #checkEntryName(byte[])}), no two entries share a name, and the entries are
+	 * sorted by name bytes, a directory comparing as its name followed by {@code /}.
 	 *
 	 * @param data the tree binary content (inflated, without header)
 	 * @return the list of entries in the tree.
+	 * @throws IllegalArgumentException if the tree is truncated or malformed, or fails one of the checks
 	 */
 	static List<TreeEntry> decodeTree(byte[] data)
 	{
 		LinkedList<TreeEntry> entries = new LinkedList<>();
+		Set<String> names = new HashSet<>();
+		byte[] previous = null;
+		boolean previousDir = false;
 
 		int i = 0, mark = 0;
 		while( i < data.length )
 		{
 			// =========== PARSE FILE MODE
 			mark = i;
-			while( data[i] != ' ' ) i++;
+			while( i < data.length && data[i] != ' ' ) i++;
+			if( i >= data.length ) throw new IllegalArgumentException("Corrupted tree object");
 			String mode = new String(data, mark, i - mark, StandardCharsets.US_ASCII);
 			if( !mode.equals("100644") && !mode.equals("100755") && !mode.equals("040000") && !mode.equals("40000") )
 				throw new IllegalArgumentException("Illegal tree object mode: " + mode);
@@ -897,8 +904,11 @@ public class Bare
 
 			// =========== PARSE FILE NAME
 			mark = i;
-			while( data[i] != 0 ) i++;
-			String entryName = new String(data, mark, i - mark, StandardCharsets.ISO_8859_1);
+			while( i < data.length && data[i] != 0 ) i++;
+			if( i >= data.length ) throw new IllegalArgumentException("Corrupted tree object");
+			byte[] name = Arrays.copyOfRange(data, mark, i);
+			checkEntryName(name);
+			String entryName = new String(name, StandardCharsets.ISO_8859_1);
 			i++; // skip \0
 
 			// =========== PARSE FILE SHA
@@ -906,10 +916,138 @@ public class Bare
 			String sha = sha2hex(data, i);
 			i += 20;
 
+			// =========== CHECK ORDER: by name bytes, a directory comparing as its name followed by '/'
+			boolean dir = mode.equals("40000");
+			if( !names.add(entryName) )
+				throw new IllegalArgumentException("Duplicate tree entry name: " + entryName);
+			if( previous != null && compareEntries(previous, previousDir, name, dir) > 0 )
+				throw new IllegalArgumentException("Tree entries are not sorted: " + entryName);
+			previous = name;
+			previousDir = dir;
+
 			entries.add(new TreeEntry(mode, entryName, sha));
 		}
 
 		return entries;
+	}
+
+	/**
+	 * Refuses a tree entry name that git refuses: an empty name, {@code .}, {@code ..}, a name holding {@code /},
+	 * and any name a file system may resolve to {@code .git} (see {@link #isNtfsDotGit(byte[])} and
+	 * {@link #isHfsDotGit(byte[])}). Names that only start with {@code .git}, such as {@code .gitignore}, are valid.
+	 *
+	 * @param name the raw entry name
+	 * @throws IllegalArgumentException if the name is refused
+	 */
+	private static void checkEntryName(byte[] name)
+	{
+		String text = new String(name, StandardCharsets.ISO_8859_1);
+		if( name.length == 0 ) throw new IllegalArgumentException("Empty tree entry name");
+		if( text.equals(".") || text.equals("..") ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
+		if( text.indexOf('/') >= 0 ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
+		if( isNtfsDotGit(name) || isHfsDotGit(name) ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
+	}
+
+	/**
+	 * Compares two tree entries in the git tree order: by name bytes, a directory comparing as its name followed by
+	 * {@code /}.
+	 *
+	 * @param a the first name
+	 * @param aDir whether the first entry is a directory
+	 * @param b the second name
+	 * @param bDir whether the second entry is a directory
+	 * @return a negative number, zero or a positive number as the first entry sorts before, with or after the second
+	 */
+	private static int compareEntries(byte[] a, boolean aDir, byte[] b, boolean bDir)
+	{
+		int len = Math.min(a.length, b.length);
+		for( int k = 0; k < len; k++ )
+			if( a[k] != b[k] ) return (a[k] & 0xFF) - (b[k] & 0xFF);
+		int ca = len < a.length ? a[len] & 0xFF : (aDir ? '/' : 0);
+		int cb = len < b.length ? b[len] & 0xFF : (bDir ? '/' : 0);
+		return ca - cb;
+	}
+
+	/**
+	 * Tells whether Windows may resolve a name to {@code .git}, as git checks it: a path segment (separated by
+	 * {@code /} or {@code \}) made of {@code .git} or of its short name {@code git~1}, in any case, followed only by
+	 * spaces and dots up to the end of the segment or an alternate stream marker {@code :}.
+	 *
+	 * @param name the raw entry name
+	 * @return true if the name resolves to {@code .git} on Windows
+	 */
+	private static boolean isNtfsDotGit(byte[] name)
+	{
+		String text = new String(name, StandardCharsets.ISO_8859_1);
+		for( String segment : text.split("[/\\\\]", -1) )
+		{
+			int skip;
+			if( segment.regionMatches(true, 0, ".git", 0, 4) ) skip = 4;
+			else if( segment.regionMatches(true, 0, "git~1", 0, 5) ) skip = 5;
+			else continue;
+
+			int end = segment.indexOf(':', skip);
+			if( end < 0 ) end = segment.length();
+			boolean only = true;
+			for( int k = skip; k < end && only; k++ )
+				only = segment.charAt(k) == ' ' || segment.charAt(k) == '.';
+			if( only ) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Tells whether macOS may resolve a name to {@code .git}, as git checks it: the name is {@code .git} in any case
+	 * once the code points HFS+ ignores are removed (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF).
+	 * The name is read as UTF-8; an invalid sequence ends it, as git reads it.
+	 *
+	 * @param name the raw entry name
+	 * @return true if the name resolves to {@code .git} on macOS
+	 */
+	private static boolean isHfsDotGit(byte[] name)
+	{
+		int[] pos = { 0 };
+		if( nextHfsChar(name, pos) != '.' ) return false;
+		for( char expected : new char[] { 'g', 'i', 't' } )
+		{
+			int c = nextHfsChar(name, pos);
+			if( c > 127 || Character.toLowerCase(c) != expected ) return false;
+		}
+		int c = nextHfsChar(name, pos);
+		return c == 0 || c == '/';
+	}
+
+	/**
+	 * Reads the next UTF-8 code point that HFS+ does not ignore.
+	 *
+	 * @param name the raw name
+	 * @param pos the read position, moved past the code point
+	 * @return the code point, or 0 at the end of the name or on an invalid sequence
+	 */
+	private static int nextHfsChar(byte[] name, int[] pos)
+	{
+		while( pos[0] < name.length )
+		{
+			int b = name[pos[0]] & 0xFF;
+			int length = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
+			if( length == 0 || pos[0] + length > name.length ) return 0;
+			int c = length == 1 ? b : b & (0xFF >> (length + 1));
+			for( int k = 1; k < length; k++ )
+			{
+				int next = name[pos[0] + k] & 0xFF;
+				if( (next & 0xC0) != 0x80 ) return 0;
+				c = (c << 6) | (next & 0x3F);
+			}
+			// the sequences git refuses as invalid: overlong forms, surrogates, beyond U+10FFFF, U+FFFE and U+FFFF
+			if( (length == 2 && c < 0x80) || (length == 3 && c < 0x800) || (length == 4 && c < 0x10000)
+				|| (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF || c == 0xFFFE || c == 0xFFFF )
+				return 0;
+			pos[0] += length;
+			if( (c >= 0x200C && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x206A && c <= 0x206F) || c == 0xFEFF )
+				continue;
+			return c;
+		}
+		return 0;
 	}
 
 	/**
