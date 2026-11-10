@@ -21,7 +21,6 @@ import aeonics.manager.Logger;
 import aeonics.manager.Manager;
 import aeonics.manager.Security;
 import aeonics.template.Parameter;
-import aeonics.util.StringUtils;
 import aeonics.util.Tuples.Triple;
 import aeonics.util.Tuples.Tuple;
 
@@ -34,6 +33,12 @@ import aeonics.util.Tuples.Tuple;
  * <p>
  * Repo lookup: the repo name is extracted from the URL path and resolved via
  * {@code Registry.of(GitRepo.class).get(repoName)}.
+ * <p>
+ * Access: a request authenticates with HTTP Basic, the user login and a token of that user as the password.
+ * Credentials that do not identify an active user are answered 401 with a Basic challenge, so that the git client
+ * asks for them again. A valid token is refused with 403 when it lacks the configured scope or when the user is not
+ * granted the repository (see {@link GitRepo}). The repository is looked up after these checks, so that an unknown
+ * repository answers like an existing one.
  */
 public class GitEndpoints
 {
@@ -53,30 +58,64 @@ public class GitEndpoints
 	}
 
 	/**
-	 * Authenticates a git request using Basic auth and validates the token scope.
+	 * Authenticates a git request using Basic auth and checks its access to the repository.
+	 * The credentials are split on the first colon (RFC 7617): the user login, then a token of that user.
 	 *
 	 * @param request the HTTP request data
-	 * @return the authenticated user
-	 * @throws HttpException if authentication fails
+	 * @param repo the repository, as named in the request url
+	 * @param operation the operation on the repository, {@code read} or {@code write}
+	 * @return the authenticated user, or null when the credentials are missing or do not identify a user
+	 * @throws HttpException 403 if the token lacks the configured scope or the user is not granted the operation
 	 */
-	private static User.Type authenticate(Data request)
+	private static User.Type authenticate(Data request, String repo, String operation)
 	{
-		if( request.get("headers").isEmpty("authorization") )
-			return null;
+		String header = request.get("headers").asString("authorization");
+		if( !header.startsWith("Basic ") ) return null;
 
-		String b64 = request.get("headers").asString("authorization");
-		if( !b64.startsWith("Basic ") ) throw new HttpException(403, "Invalid authentication type");
-		String[] raw = StringUtils.split(new String(Base64.getDecoder().decode(b64.substring(6)), StandardCharsets.UTF_8), ":");
-		if( raw.length != 2 ) throw new HttpException(403, "Invalid authentication encoding");
-		Token t = Manager.of(Security.class).authenticate(raw[1], true);
-		if( t == null ) throw new HttpException(403, "Invalid token");
+		String credentials;
+		try { credentials = new String(Base64.getDecoder().decode(header.substring(6).trim()), StandardCharsets.UTF_8); }
+		catch(IllegalArgumentException e) { return null; }
+		int colon = credentials.indexOf(':');
+		if( colon < 0 ) return null;
+
+		Token t = Manager.of(Security.class).authenticate(credentials.substring(colon + 1), true);
+		User.Type user = t == null ? null : t.user();
+		if( user == null || !user.login().equals(credentials.substring(0, colon)) ) return null;
 
 		String scope = Manager.of(Config.class).get(Git.class, "scope").asString();
 		if( scope == null || scope.isEmpty() ) scope = "git";
 		if( !t.inScope(scope) ) throw new HttpException(403, "Invalid scope");
-		if( !t.user().login().equals(raw[0]) ) throw new HttpException(403, "Token mismatch");
+		if( !Manager.of(Security.class).granted(user, "git", Data.map().put("repo", repo).put("operation", operation)) )
+			throw new HttpException(403, "Access denied");
 
-		return t.user();
+		return user;
+	}
+
+	/**
+	 * The 401 answer with the Basic challenge, so that the git client asks for credentials.
+	 *
+	 * @return the http response
+	 */
+	private static Data challenge()
+	{
+		return Data.map()
+			.put("isHttpResponse", true)
+			.put("code", 401)
+			.put("headers", Data.map().put("WWW-Authenticate", "Basic realm=\"restricted\""));
+	}
+
+	/**
+	 * Tells whether the request asks for protocol v2: the {@code Git-Protocol} header is a colon separated list of
+	 * {@code key=value} parameters, and only {@code version=2} selects v2. Any other version is served as v1.
+	 *
+	 * @param request the HTTP request data
+	 * @return true for protocol v2
+	 */
+	private static boolean isV2(Data request)
+	{
+		for( String parameter : request.get("headers").asString("git-protocol").split(":") )
+			if( parameter.equals("version=2") ) return true;
+		return false;
 	}
 
 	/**
@@ -114,30 +153,22 @@ public class GitEndpoints
 			.<Endpoint.Rest.Type>cast()
 			.process((data, user, request) ->
 			{
-				user = authenticate(request.content());
-				if( user == null )
-				{
-					return Data.map()
-						.put("isHttpResponse", true)
-						.put("code", 401)
-						.put("headers", Data.map().put("WWW-Authenticate", "Basic realm=\"restricted\""));
-				}
+				String service = data.asString("service");
+				if( !service.equals("git-upload-pack") && !service.equals("git-receive-pack") )
+					throw new HttpException(400, "Invalid service request");
 
 				String repoName = data.asString("repo");
+				user = authenticate(request.content(), repoName, service.equals("git-upload-pack") ? "read" : "write");
+				if( user == null ) return challenge();
+
 				GitRepo.Type repo = resolveRepo(repoName);
 				Storage.Type store = repo.store();
 				String repoRoot = repo.root();
 
 				synchronized(store)
 				{
-					if( !data.asString("service").equals("git-upload-pack") && !data.asString("service").equals("git-receive-pack") )
-						throw new HttpException(400, "Invalid service request");
-
-					String gitProtocol = request.content().get("headers").asString("git-protocol");
-					boolean isV2 = gitProtocol != null && gitProtocol.contains("version=2");
-
 					byte[] pack;
-					if( isV2 && data.asString("service").equals("git-upload-pack") )
+					if( isV2(request.content()) && service.equals("git-upload-pack") )
 					{
 						pack = ProtocolV2.encodeCapabilityAdvertisement();
 					}
@@ -151,7 +182,7 @@ public class GitEndpoints
 							headBranch = Git.headBranch(store.getString(repoRoot + "/HEAD"));
 						}
 						catch(IllegalStateException e) { throw new HttpException(400, "Repository HEAD is not a valid symbolic ref"); }
-						pack = ProtocolV1.encodeRefsResponse(data.asString("service"), refs, Bare.shallow(store, repoRoot), headBranch);
+						pack = ProtocolV1.encodeRefsResponse(service, refs, Bare.shallow(store, repoRoot), headBranch);
 					}
 
 					return Data.map()
@@ -159,7 +190,7 @@ public class GitEndpoints
 						.put("code", 200)
 						.put("body", new String(pack, StandardCharsets.ISO_8859_1))
 						.put("headers", Data.map().put("content-encoding", null))
-						.put("mime", data.asString("service").equals("git-upload-pack") ? "application/x-git-upload-pack-advertisement" : "application/x-git-receive-pack-advertisement");
+						.put("mime", service.equals("git-upload-pack") ? "application/x-git-upload-pack-advertisement" : "application/x-git-receive-pack-advertisement");
 				}
 			})
 			.url(root + "/{repo}/info/refs")
@@ -181,16 +212,10 @@ public class GitEndpoints
 			.<Endpoint.Rest.Type>cast()
 			.process((data, user, request) ->
 			{
-				user = authenticate(request.content());
-				if( user == null )
-				{
-					return Data.map()
-						.put("isHttpResponse", true)
-						.put("code", 401)
-						.put("headers", Data.map().put("WWW-Authenticate", "Basic realm=\"restricted\""));
-				}
-				
 				String repoName = data.asString("repo");
+				user = authenticate(request.content(), repoName, "read");
+				if( user == null ) return challenge();
+
 				GitRepo.Type repo = resolveRepo(repoName);
 				Storage.Type store = repo.store();
 				String repoRoot = repo.root();
@@ -206,10 +231,7 @@ public class GitEndpoints
 
 						String upload = request.content().get("body").asString();
 
-						String gitProtocol = request.content().get("headers").asString("git-protocol");
-						boolean isV2 = gitProtocol != null && gitProtocol.contains("version=2");
-
-						if( isV2 )
+						if( isV2(request.content()) )
 						{
 							String command = ProtocolV2.parseCommand(upload);
 							if( "ls-refs".equals(command) )
@@ -312,16 +334,10 @@ public class GitEndpoints
 			.<Endpoint.Rest.Type>cast()
 			.process((data, user, request) ->
 			{
-				user = authenticate(request.content());
-				if( user == null )
-				{
-					return Data.map()
-						.put("isHttpResponse", true)
-						.put("code", 401)
-						.put("headers", Data.map().put("WWW-Authenticate", "Basic realm=\"restricted\""));
-				}
-
 				String repoName = data.asString("repo");
+				user = authenticate(request.content(), repoName, "write");
+				if( user == null ) return challenge();
+
 				GitRepo.Type repo = resolveRepo(repoName);
 				Storage.Type store = repo.store();
 				String repoRoot = repo.root();
