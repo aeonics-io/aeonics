@@ -163,8 +163,9 @@ public class Bare
 				throw new IllegalArgumentException("Invalid object type: " + type);
 
 			long size = Long.parseLong(parts[1]);
-			if( size < 0 || size > Git.objectLimit() )
-				throw new IllegalArgumentException("Object too large: " + size + " bytes, the limit is " + Git.objectLimit());
+			// a stored object is read whatever the current limit: only its own header bounds it
+			if( size < 0 || size > Integer.MAX_VALUE - 8 )
+				throw new IllegalArgumentException("Invalid object size: " + size);
 			byte[] body = raw.readNBytes((int) size);
 			if( body.length != size || raw.read() != -1 )
 				throw new IllegalArgumentException("Object size mismatch: expected " + size);
