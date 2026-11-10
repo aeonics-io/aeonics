@@ -70,7 +70,7 @@ public class ProtocolV2
 	 * flush, so it correctly handles bodies where capability lines (e.g.
 	 * {@code object-format=sha1}) precede the {@code command=} line.
 	 *
-	 * @param body the request body decoded as UTF-8
+	 * @param body the request body, one char per byte
 	 * @return the command name (e.g. {@code "ls-refs"} or {@code "fetch"}), or
 	 *         {@code null} if no {@code command=} line is found in the capability section
 	 */
@@ -102,7 +102,7 @@ public class ProtocolV2
 	 * The length is 4 ASCII hexadecimal digits. It is either {@code 0} (flush), {@code 1} (delimiter),
 	 * or the size of the whole line including those 4 digits: at least 4, and the line must fit in the body.
 	 *
-	 * @param body the request body decoded as UTF-8
+	 * @param body the request body, one char per byte
 	 * @param i    the position of the length
 	 * @return the length, or {@code -1} if there is no valid pkt-line length at that position
 	 */
@@ -128,7 +128,7 @@ public class ProtocolV2
 	 * Phase 2: collect pkt-line payloads until the next {@code 0000} flush - these
 	 * are the command argument lines.
 	 *
-	 * @param body    the request body decoded as UTF-8
+	 * @param body    the request body, one char per byte
 	 * @param context a short label used in error messages (e.g. {@code "ls-refs"})
 	 * @return the list of trimmed argument line strings
 	 * @throws HttpException 400 if the pkt-line framing is corrupt
@@ -156,7 +156,7 @@ public class ProtocolV2
 			if( len < 0 ) throw new HttpException(400, "Corrupted or invalid " + context + " request args");
 
 			if( len == 0 ) { i += 4; break; } // flush packet - end of args
-			if( len == 1 ) { i += 4; break; } // delimiter (unexpected here, but tolerate)
+			if( len == 1 ) throw new HttpException(400, "Unexpected delimiter in the " + context + " request args");
 
 			args.add(body.substring(i + 4, i + len).trim());
 			i += len;
@@ -176,7 +176,7 @@ public class ProtocolV2
 	 *       {@code symrefs}, {@code peel}, and {@code ref-prefix &lt;value&gt;}</li>
 	 * </ol>
 	 *
-	 * @param body the request body decoded as UTF-8
+	 * @param body the request body, one char per byte
 	 * @return {@code Tuple.of(symrefs, Tuple.of(peel, prefixes))}
 	 */
 	public static Tuple<Boolean, Tuple<Boolean, List<String>>> decodeLsRefsRequest(String body)
@@ -192,7 +192,8 @@ public class ProtocolV2
 			else if( line.equals("peel") )
 				peel = true;
 			else if( line.startsWith("ref-prefix ") )
-				prefixes.add(line.substring("ref-prefix ".length()));
+				// the body holds the raw bytes: a ref name is UTF-8
+				prefixes.add(new String(line.substring("ref-prefix ".length()).getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8));
 		}
 
 		return Tuple.of(symrefs, Tuple.of(peel, prefixes));
@@ -201,7 +202,7 @@ public class ProtocolV2
 	/**
 	 * Tells whether a protocol v2 ls-refs request asks for HEAD even when it points to an unborn branch.
 	 *
-	 * @param body the request body decoded as UTF-8
+	 * @param body the request body, one char per byte
 	 * @return true if the request has the {@code unborn} argument
 	 */
 	public static boolean decodeLsRefsUnborn(String body)
@@ -308,7 +309,7 @@ public class ProtocolV2
 	 *       {@code no-progress}</li>
 	 * </ol>
 	 *
-	 * @param body the request body decoded as UTF-8
+	 * @param body the request body, one char per byte
 	 * @return {@code Tuple.of(Tuple.of(wants, haves), Tuple.of(done, flags))}
 	 */
 	public static Tuple<Tuple<Set<String>, Set<String>>, Tuple<Boolean, Set<String>>> decodeFetchRequest(String body)
@@ -320,22 +321,10 @@ public class ProtocolV2
 
 		for( String line : parseArgLines(body, "fetch") )
 		{
-			int space = line.indexOf(' ');
-
 			if( line.startsWith("want ") )
-			{
-				if( space < 0 || line.length() - space - 1 < 40 ) throw new HttpException(400, "Corrupted or invalid want line");
-				String sha = line.substring(space + 1, space + 41);
-				if( !sha.matches("[a-f0-9]{40}") ) throw new HttpException(400, "Invalid SHA in want line");
-				wants.add(sha);
-			}
+				wants.add(ProtocolV1.objectId(line.substring(5)));
 			else if( line.startsWith("have ") )
-			{
-				if( space < 0 || line.length() - space - 1 < 40 ) throw new HttpException(400, "Corrupted or invalid have line");
-				String sha = line.substring(space + 1, space + 41);
-				if( !sha.matches("[a-f0-9]{40}") ) throw new HttpException(400, "Invalid SHA in have line");
-				haves.add(sha);
-			}
+				haves.add(ProtocolV1.objectId(line.substring(5)));
 			else if( line.equals("done") )
 				done = true;
 			else if( !line.isEmpty() )
@@ -360,7 +349,7 @@ public class ProtocolV2
 		for( String line : flags )
 		{
 			if( line.startsWith("shallow ") )
-				shallows.add(line.substring(8).trim());
+				shallows.add(ProtocolV1.objectId(line.substring(8).trim()));
 			else if( line.startsWith("deepen ") )
 			{
 				try { depth = Integer.parseInt(line.substring(7).trim()); }

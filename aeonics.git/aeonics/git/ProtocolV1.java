@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -20,6 +21,7 @@ import java.util.zip.Inflater;
 
 import aeonics.entity.Storage;
 import aeonics.http.HttpException;
+import aeonics.util.StringUtils;
 import aeonics.util.Tuples.Triple;
 import aeonics.util.Tuples.Tuple;
 
@@ -137,9 +139,22 @@ public class ProtocolV1
 	}
 
 	/**
+	 * Reads an object id of a request line: 40 hexadecimal digits in either case, read as the lowercase id.
+	 *
+	 * @param value the id as sent
+	 * @return the lowercase id
+	 * @throws HttpException 400 if the value is not 40 hexadecimal digits
+	 */
+	static String objectId(String value)
+	{
+		if( value.length() != 40 || !StringUtils.isHexa(value) ) throw new HttpException(400, "Invalid object id: " + value);
+		return value.toLowerCase(Locale.ROOT);
+	}
+
+	/**
 	 * Decodes a Git upload-pack request to extract the wants and haves.
 	 *
-	 * @param body request body decoded as a string
+	 * @param body request body, one char per byte
 	 * @return a tuple with Set&lt;want&gt; and Set&lt;have&gt;
 	 */
 	public static Tuple<Set<String>, Set<String>> decodeUploadRequest(String body)
@@ -161,9 +176,8 @@ public class ProtocolV1
 			{
 				int shaEnd = line.indexOf(' ', 5);
 				if( shaEnd < 0 ) shaEnd = line.length();
-				if( shaEnd - 5 < 40 ) throw new HttpException(400, "Corrupted or invalid pack data line");
 				// always capture the SHA
-				wants.add(line.substring(5, shaEnd));
+				wants.add(objectId(line.substring(5, shaEnd)));
 
 				// first line might include capabilities after the SHA
 				if( firstLine )
@@ -192,8 +206,7 @@ public class ProtocolV1
 			{
 				int shaEnd = line.indexOf(' ', 5);
 				if( shaEnd < 0 ) shaEnd = line.length();
-				if( shaEnd - 5 < 40 ) throw new HttpException(400, "Corrupted or invalid pack data line");
-				haves.add(line.substring(5, shaEnd));
+				haves.add(objectId(line.substring(5, shaEnd)));
 			}
 			else if( line.equals("done") )
 			{
@@ -209,7 +222,7 @@ public class ProtocolV1
 	/**
 	 * Decodes the shallow related lines of a Git upload-pack request.
 	 *
-	 * @param body request body decoded as a string
+	 * @param body request body, one char per byte
 	 * @return the shallow boundaries declared by the client, the requested depth (0 if none),
 	 * and whether the client ended the negotiation with "done"
 	 * @throws HttpException if the client requests a deepen mode other than a depth
@@ -229,7 +242,7 @@ public class ProtocolV1
 
 			String line = body.substring(i + 4, i + len).trim();
 			if( line.startsWith("shallow ") )
-				shallows.add(line.substring(8).trim());
+				shallows.add(objectId(line.substring(8).trim()));
 			else if( line.startsWith("deepen ") )
 			{
 				try { depth = Integer.parseInt(line.substring(7).trim()); }
@@ -464,7 +477,10 @@ public class ProtocolV1
 
 			String[] tokens = parts[0].trim().split(" ");
 			if( tokens.length == 3 )
-				refs.put(tokens[2], Tuple.of(tokens[0], tokens[1]));
+			{
+				if( refs.containsKey(tokens[2]) ) throw new IllegalArgumentException("Ref updated twice: " + tokens[2]);
+				refs.put(tokens[2], Tuple.of(objectId(tokens[0]), objectId(tokens[1])));
+			}
 			else
 				throw new RuntimeException("Malformed pkt-line");
 		}
@@ -485,6 +501,8 @@ public class ProtocolV1
 
 		if( version != 2 )
 			throw new IllegalArgumentException("Unsupported Git packfile version: " + version);
+		if( count < 0 )
+			throw new IllegalArgumentException("Invalid object count: " + Integer.toUnsignedString(count));
 
 		// === 3. Extract objects
 		for( int i = 0; i < count; i++ )

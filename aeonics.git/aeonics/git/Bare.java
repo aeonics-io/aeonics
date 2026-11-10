@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -139,6 +140,7 @@ public class Bare
 	{
 		if( sha == null || sha.length() != 40 || !StringUtils.isHexa(sha) )
 			throw new IllegalArgumentException("Invalid hash: " + sha);
+		sha = sha.toLowerCase(Locale.ROOT);
 
 		String path = sha2path(root, sha);
 
@@ -231,6 +233,7 @@ public class Bare
 		if( sha == null ) sha = store.getString(root + "/refs/tags/" + ref);
 		if( sha == null ) throw new IllegalArgumentException("Invalid ref: " + ref);
 		if( sha.length() != 40 || !StringUtils.isHexa(sha) ) throw new IllegalArgumentException("Invalid ref sha: " + sha);
+		sha = sha.toLowerCase(Locale.ROOT);
 		if( sha.equals("0000000000000000000000000000000000000000") ) return null;
 
 		// find the first commit it points to, peeling annotated tags (a tag may point to another tag)
