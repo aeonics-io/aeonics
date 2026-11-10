@@ -211,23 +211,11 @@ public class ProtocolV2
 	}
 
 	/**
-	 * Encodes a protocol v2 ls-refs response.
-	 * <p>
-	 * For each ref in {@code refs}, this method applies the following rules:
-	 * <ul>
-	 *   <li>If {@code prefixes} is non-empty, only include refs whose name matches
-	 *       at least one prefix (prefix matching is by string prefix).</li>
-	 *   <li>{@code HEAD} is special: always included when no prefixes are set, or
-	 *       when any prefix equals {@code "HEAD"} or starts with
-	 *       {@code "refs/heads/"}.</li>
-	 *   <li>Each ref line is {@code <sha> <refname>}, and when {@code symrefs} is
-	 *       {@code true} and the ref is {@code HEAD}, the suffix
-	 *       {@code symref-target:refs/heads/<headBranch>} is appended.</li>
-	 * </ul>
+	 * Encodes a protocol v2 ls-refs response, without peeled ids.
 	 *
 	 * @param refs       the refs to advertise (ref name -> SHA hex)
 	 * @param symrefs    whether to include symref targets
-	 * @param peel       whether to include peeled tags (currently unused, reserved)
+	 * @param peel       whether to include peeled tags (no ref is peeled here)
 	 * @param prefixes   the ref prefixes the client requested
 	 * @param headBranch the branch HEAD currently points to (e.g. {@code "main"})
 	 * @return the full pkt-line encoded ls-refs response
@@ -238,13 +226,12 @@ public class ProtocolV2
 	}
 
 	/**
-	 * Encodes a protocol v2 ls-refs response, including an {@code unborn HEAD} line when HEAD points to a
-	 * branch without commits and the client asked for it, so that a clone of an empty repository checks out
-	 * that branch.
+	 * Encodes a protocol v2 ls-refs response, with an unborn HEAD when asked, without peeled ids: see
+	 * {@link #encodeLsRefsResponse(Map, Map, boolean, boolean, List, String, boolean)} for the rules.
 	 *
 	 * @param refs       the refs to advertise (ref name -> SHA hex)
 	 * @param symrefs    whether to include symref targets
-	 * @param peel       whether to include peeled tags (currently unused, reserved)
+	 * @param peel       whether to include peeled tags (no ref is peeled here)
 	 * @param prefixes   the ref prefixes the client requested
 	 * @param headBranch the branch HEAD currently points to (e.g. {@code "main"})
 	 * @param unborn     whether the client asked for HEAD when it points to an unborn branch
@@ -252,38 +239,56 @@ public class ProtocolV2
 	 */
 	public static byte[] encodeLsRefsResponse(Map<String, String> refs, boolean symrefs, boolean peel, List<String> prefixes, String headBranch, boolean unborn)
 	{
+		return encodeLsRefsResponse(refs, Collections.emptyMap(), symrefs, peel, prefixes, headBranch, unborn);
+	}
+
+	/**
+	 * Encodes a protocol v2 ls-refs response, as git answers it:
+	 * <ul>
+	 *   <li>without prefixes every ref is listed, otherwise only the refs whose name starts with one of them,
+	 *       HEAD included (so HEAD is listed for the prefix {@code HEAD}, never for {@code refs/heads/});</li>
+	 *   <li>each ref line is {@code <sha> <refname>}; with {@code symrefs}, HEAD carries
+	 *       {@code symref-target:refs/heads/<headBranch>}; with {@code peel}, a ref to an annotated tag carries
+	 *       {@code peeled:<id>}, the id of the object the tag finally points to;</li>
+	 *   <li>with {@code unborn}, a HEAD pointing to a branch without commits is listed as {@code unborn HEAD}, so
+	 *       that a clone of an empty repository checks out that branch.</li>
+	 * </ul>
+	 *
+	 * @param refs       the refs to advertise (ref name -> SHA hex)
+	 * @param peeled     the peeled id of each ref to an annotated tag (ref name -> SHA hex), see
+	 *                   {@link Operations#peeled(aeonics.entity.Storage.Type, String, Map)}
+	 * @param symrefs    whether to include symref targets
+	 * @param peel       whether to include peeled tags
+	 * @param prefixes   the ref prefixes the client requested
+	 * @param headBranch the branch HEAD currently points to (e.g. {@code "main"})
+	 * @param unborn     whether the client asked for HEAD when it points to an unborn branch
+	 * @return the full pkt-line encoded ls-refs response
+	 */
+	public static byte[] encodeLsRefsResponse(Map<String, String> refs, Map<String, String> peeled, boolean symrefs, boolean peel, List<String> prefixes, String headBranch, boolean unborn)
+	{
 		try
 		{
 			ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-			boolean headPrefixAllowed = prefixes.isEmpty()
-				|| prefixes.contains("HEAD")
-				|| prefixes.stream().anyMatch(p -> p.startsWith("refs/heads/"));
 
 			for( Map.Entry<String, String> entry : refs.entrySet() )
 			{
 				String name = entry.getKey();
 				String sha = entry.getValue();
 
-				boolean include;
-				if( name.equals("HEAD") )
-					include = headPrefixAllowed;
-				else if( prefixes.isEmpty() )
-					include = true;
-				else
-					include = prefixes.stream().anyMatch(name::startsWith);
-
-				if( !include ) continue;
+				if( !prefixes.isEmpty() && prefixes.stream().noneMatch(name::startsWith) ) continue;
 
 				StringBuilder line = new StringBuilder();
 				line.append(sha).append(' ').append(name);
 
 				if( symrefs && name.equals("HEAD") && headBranch != null && !headBranch.isEmpty() )
 					line.append(" symref-target:refs/heads/").append(headBranch);
+				if( peel && peeled.containsKey(name) )
+					line.append(" peeled:").append(peeled.get(name));
 
 				ProtocolV1.writePktLine(out, line.toString());
 			}
 
+			boolean headPrefixAllowed = prefixes.isEmpty() || prefixes.stream().anyMatch("HEAD"::startsWith);
 			if( unborn && headPrefixAllowed && !refs.containsKey("HEAD") && headBranch != null && !headBranch.isEmpty() )
 				ProtocolV1.writePktLine(out, "unborn HEAD" + (symrefs ? " symref-target:refs/heads/" + headBranch : ""));
 
