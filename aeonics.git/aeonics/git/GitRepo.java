@@ -19,10 +19,10 @@ import aeonics.util.Tuples.Tuple;
  * <p>
  * Access to a repository is decided by the security manager:
  * {@code Security.granted(user, "git", {"repo": <repository>, "operation": <operation>})}, where the repository is
- * the name used in the request url and the operation is {@code read} to fetch or clone and {@code write} to push.
- * The access is refused unless a policy of the {@code git} scope allows it and none denies it. For example, an allow
- * policy whose rule matches the context property {@code repo} opens that repository to every authenticated git
- * caller.
+ * the entity name, which the request url must use exactly, and the operation is {@code read} to fetch or clone and
+ * {@code write} to push. The access is refused unless a policy of the {@code git} scope allows it and none denies it.
+ * For example, an allow policy whose rule matches the context property {@code repo} opens that repository to every
+ * authenticated git caller.
  */
 public class GitRepo extends Item<GitRepo.Type>
 {

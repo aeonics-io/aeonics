@@ -31,8 +31,8 @@ import aeonics.util.Tuples.Tuple;
  * {@code {root}/{repoName}/git-receive-pack} where root is configured via
  * {@code Manager.of(Config.class).get(Git.class, "root")}.
  * <p>
- * Repo lookup: the repo name is extracted from the URL path and resolved via
- * {@code Registry.of(GitRepo.class).get(repoName)}.
+ * Repo lookup: the repo name is extracted from the URL path and matched exactly against the name of the
+ * registered {@link GitRepo} entities.
  * <p>
  * Access: a request authenticates with HTTP Basic, the user login and a token of that user as the password.
  * Credentials that do not identify an active user are answered 401 with a Basic challenge, so that the git client
@@ -59,10 +59,11 @@ public class GitEndpoints
 
 	/**
 	 * Authenticates a git request using Basic auth and checks its access to the repository.
-	 * The credentials are split on the first colon (RFC 7617): the user login, then a token of that user.
+	 * The scheme name is case-insensitive (RFC 7235) and the credentials are split on the first colon (RFC 7617):
+	 * the user login, then a token of that user. The validity of the token is extended only when both match.
 	 *
 	 * @param request the HTTP request data
-	 * @param repo the repository, as named in the request url
+	 * @param repo the repository name, as written in the request url
 	 * @param operation the operation on the repository, {@code read} or {@code write}
 	 * @return the authenticated user, or null when the credentials are missing or do not identify a user
 	 * @throws HttpException 403 if the token lacks the configured scope or the user is not granted the operation
@@ -70,7 +71,7 @@ public class GitEndpoints
 	private static User.Type authenticate(Data request, String repo, String operation)
 	{
 		String header = request.get("headers").asString("authorization");
-		if( !header.startsWith("Basic ") ) return null;
+		if( !header.regionMatches(true, 0, "Basic ", 0, 6) ) return null;
 
 		String credentials;
 		try { credentials = new String(Base64.getDecoder().decode(header.substring(6).trim()), StandardCharsets.UTF_8); }
@@ -78,9 +79,11 @@ public class GitEndpoints
 		int colon = credentials.indexOf(':');
 		if( colon < 0 ) return null;
 
-		Token t = Manager.of(Security.class).authenticate(credentials.substring(colon + 1), true);
+		String token = credentials.substring(colon + 1);
+		Token t = Manager.of(Security.class).authenticate(token, false);
 		User.Type user = t == null ? null : t.user();
 		if( user == null || !user.login().equals(credentials.substring(0, colon)) ) return null;
+		Manager.of(Security.class).authenticate(token, true);
 
 		String scope = Manager.of(Config.class).get(Git.class, "scope").asString();
 		if( scope == null || scope.isEmpty() ) scope = "git";
@@ -119,15 +122,15 @@ public class GitEndpoints
 	}
 
 	/**
-	 * Resolves a GitRepo entity by name from the registry.
+	 * Resolves a GitRepo entity from the registry by its exact name, as git addresses a repository.
 	 *
-	 * @param repoName the repository name/ID
+	 * @param repoName the repository name
 	 * @return the GitRepo.Type entity
 	 * @throws HttpException if the repo is not found or has no storage configured
 	 */
 	private static GitRepo.Type resolveRepo(String repoName)
 	{
-		GitRepo.Type repo = Registry.of(GitRepo.class).get(repoName);
+		GitRepo.Type repo = Registry.of(GitRepo.class).get(r -> r != null && repoName.equals(r.name()));
 		if( repo == null ) throw new HttpException(404, "Repository not found: " + repoName);
 		if( repo.store() == null ) throw new HttpException(500, "Repository has no storage configured");
 		return repo;
