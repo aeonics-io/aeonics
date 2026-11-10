@@ -111,8 +111,16 @@ public class Operations
 				String oldSha = entry.getValue().a;
 				String newSha = entry.getValue().b;
 
-				// Deletion case: skip validation
-				if( "0000000000000000000000000000000000000000".equals(newSha) ) continue;
+				// Deletion case: the ref must exist and still hold the old id
+				if( "0000000000000000000000000000000000000000".equals(newSha) )
+				{
+					String path = root + "/" + ref;
+					if( !store.containsEntry(path) )
+						throw new IllegalStateException("Cannot delete " + ref + ": the ref does not exist");
+					if( !store.getString(path).trim().equals(oldSha) )
+						throw new IllegalStateException("Version mismatch. Pull for updates first");
+					continue;
+				}
 
 				// Validate new SHA format
 				if( !newSha.matches("[a-f0-9]{40}") )
