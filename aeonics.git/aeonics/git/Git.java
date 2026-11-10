@@ -12,7 +12,8 @@ public class Git
 
 	/**
 	 * Returns the maximum size of a git object, declared or decompressed. A larger object is refused when a push is
-	 * unpacked, when a delta is applied, and when an object is written to or read from the store.
+	 * unpacked, when a delta is applied, and when an object is written to the store. A stored object is read whatever
+	 * the limit, so lowering it never makes the repository unreadable.
 	 *
 	 * @return the limit in bytes
 	 */
@@ -20,7 +21,7 @@ public class Git
 
 	/**
 	 * Sets the maximum size of a git object, declared or decompressed. An object is held in a byte array, so the limit
-	 * cannot exceed the largest array size. Lowering it makes the stored objects above the new limit unreadable.
+	 * cannot exceed the largest array size.
 	 *
 	 * @param limit the limit in bytes
 	 * @throws IllegalArgumentException if the limit is not positive or exceeds {@code Integer.MAX_VALUE - 8}
