@@ -4,6 +4,33 @@ public class Git
 {
 	private Git() {}
 
+	/** The default maximum size of a git object in bytes, declared or decompressed: 10 MB. */
+	public static final long DEFAULT_OBJECT_LIMIT = 10_485_760;
+
+	/** The maximum size of a git object in bytes, declared or decompressed. */
+	private static volatile long objectLimit = DEFAULT_OBJECT_LIMIT;
+
+	/**
+	 * Returns the maximum size of a git object, declared or decompressed. A larger object is refused when a push is
+	 * unpacked, when a delta is applied, and when an object is written to or read from the store.
+	 *
+	 * @return the limit in bytes
+	 */
+	public static long objectLimit() { return objectLimit; }
+
+	/**
+	 * Sets the maximum size of a git object, declared or decompressed. An object is held in a byte array, so the limit
+	 * cannot exceed the largest array size. Lowering it makes the stored objects above the new limit unreadable.
+	 *
+	 * @param limit the limit in bytes
+	 * @throws IllegalArgumentException if the limit is not positive or exceeds {@code Integer.MAX_VALUE - 8}
+	 */
+	public static void objectLimit(long limit)
+	{
+		if( limit <= 0 || limit > Integer.MAX_VALUE - 8 ) throw new IllegalArgumentException("Invalid object size limit: " + limit);
+		objectLimit = limit;
+	}
+
 	/**
 	 * Checks a branch or tag name, without its {@code refs/heads/} or {@code refs/tags/} prefix, against the
 	 * git ref name rules (git check-ref-format). The name is checked as given and never normalised, so a name

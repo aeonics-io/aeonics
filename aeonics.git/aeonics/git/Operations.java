@@ -111,12 +111,17 @@ public class Operations
 				String oldSha = entry.getValue().a;
 				String newSha = entry.getValue().b;
 
-				// Deletion case: the ref must exist and still hold the old id
+				// Deletion case: an existing ref must still hold the old id. A missing ref is already deleted, unless the
+				// client expected it to hold an object of the repository: then it changed since the client read it
 				if( "0000000000000000000000000000000000000000".equals(newSha) )
 				{
 					String path = root + "/" + ref;
 					if( !store.containsEntry(path) )
-						throw new IllegalStateException("Cannot delete " + ref + ": the ref does not exist");
+					{
+						if( oldSha != null && oldSha.matches("[a-f0-9]{40}") && store.containsEntry(Bare.sha2path(root, oldSha)) )
+							throw new IllegalStateException("Version mismatch. Pull for updates first");
+						continue;
+					}
 					if( !store.getString(path).trim().equals(oldSha) )
 						throw new IllegalStateException("Version mismatch. Pull for updates first");
 					continue;
@@ -625,8 +630,7 @@ public class Operations
 				String sha = Bare.sha2hex(data, i);
 				i += 20;
 
-				// some clients omit the leading zero of the directory mode
-				if( known.add(sha) && (mode.equals("40000") || mode.equals("040000")) )
+				if( known.add(sha) && mode.equals("40000") )
 					work.push(sha);
 			}
 		}
