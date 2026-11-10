@@ -150,7 +150,11 @@ public class Bare
 			ByteArrayOutputStream tmp = new ByteArrayOutputStream();
 			int b;
 			while( (b = raw.read()) != -1 && b != 0 )
+			{
+				// "<type> <size>": the longest type and a size of at most 19 digits
+				if( tmp.size() >= 26 ) throw new IllegalArgumentException("Invalid object header");
 				tmp.write(b);
+			}
 
 			String header = new String(tmp.toByteArray(), StandardCharsets.UTF_8);
 			String[] parts = header.split(" ");
@@ -158,13 +162,16 @@ public class Bare
 			if( !objectTypes.contains(type) )
 				throw new IllegalArgumentException("Invalid object type: " + type);
 
-			int size = Integer.parseInt(parts[1]);
-			byte[] body = raw.readAllBytes();
-			if( body.length != size )
-				throw new IllegalArgumentException("Object size mismatch: expected " + size + ", got " + body.length);
+			long size = Long.parseLong(parts[1]);
+			if( size < 0 || size > Git.objectLimit() )
+				throw new IllegalArgumentException("Object too large: " + size + " bytes, the limit is " + Git.objectLimit());
+			byte[] body = raw.readNBytes((int) size);
+			if( body.length != size || raw.read() != -1 )
+				throw new IllegalArgumentException("Object size mismatch: expected " + size);
 
 			return Tuple.of(type, body);
 		}
+		catch(IllegalArgumentException e) { throw e; }
 		catch(Exception e)
 		{
 			throw new RuntimeException(e.getMessage(), e);
@@ -406,6 +413,8 @@ public class Bare
 				throw new IllegalArgumentException("Invalid object type: " + type);
 
 			if( content == null ) content = new byte[0];
+			if( content.length > Git.objectLimit() )
+				throw new IllegalArgumentException("Object too large: " + content.length + " bytes, the limit is " + Git.objectLimit());
 
 			try
 			{
@@ -897,10 +906,9 @@ public class Bare
 			while( i < data.length && data[i] != ' ' ) i++;
 			if( i >= data.length ) throw new IllegalArgumentException("Corrupted tree object");
 			String mode = new String(data, mark, i - mark, StandardCharsets.US_ASCII);
-			if( !mode.equals("100644") && !mode.equals("100755") && !mode.equals("040000") && !mode.equals("40000") )
+			if( !mode.equals("100644") && !mode.equals("100755") && !mode.equals("40000") )
 				throw new IllegalArgumentException("Illegal tree object mode: " + mode);
 			i++; // skip space
-			if( mode.equals("040000") ) mode = "40000"; // git writes directories as 40000, trees written by older versions use 040000
 
 			// =========== PARSE FILE NAME
 			mark = i;

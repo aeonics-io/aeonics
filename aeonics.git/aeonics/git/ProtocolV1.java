@@ -493,9 +493,18 @@ public class ProtocolV1
 			int b = data[pos++] & 0xFF;
 			int type = (b >> 4) & 0x07;
 
-			// skip the size, we dont need it
+			// the declared size of the object (of the delta data for a delta), refused before inflating when too large
+			long size = b & 0x0F;
+			int shift = 4;
 			while ((b & 0x80) != 0)
+			{
 				b = data[pos++] & 0xFF;
+				if( shift > 56 ) throw new IllegalArgumentException("Invalid object size");
+				size |= (long) (b & 0x7F) << shift;
+				shift += 7;
+			}
+			if( size > Git.objectLimit() )
+				throw new IllegalArgumentException("Object too large: " + size + " bytes, the limit is " + Git.objectLimit());
 
 			Tuple<String, byte[]> deltaBaseObject = null;
 			if( type == 6 )
@@ -537,7 +546,13 @@ public class ProtocolV1
 					if( n > 0 ) bos.write(out, 0, n);
 					else if( inf.needsInput() )
 						throw new IllegalArgumentException("truncated deflate stream");
+					else if( inf.needsDictionary() )
+						throw new IllegalArgumentException("deflate stream with a preset dictionary");
+					if( bos.size() > size )
+						throw new IllegalArgumentException("Object larger than its declared size of " + size + " bytes");
 				}
+				if( bos.size() != size )
+					throw new IllegalArgumentException("Object size mismatch: declared " + size + ", got " + bos.size());
 
 				pos = compressedStart + inf.getTotalIn();   // exact end of this object->s deflate
 
@@ -707,26 +722,30 @@ public class ProtocolV1
 		int pos = 0;
 
 		// first check the base size
-		int baseSize = 0;
+		long baseSize = 0;
 		int shift = 0;
 		while (true)
 		{
 			int b = deltas[pos++] & 0xFF;
+			if( shift > 56 ) throw new IOException("Invalid base size");
 			baseSize |= (long)(b & 0x7F) << shift;
 			if ((b & 0x80) == 0) break;
 			shift += 7;
 		}
 		if( baseSize != base.length ) throw new IOException("Base size mismatch");
 
-		// read the result size for later
-		int resultSize = 0;
+		// read the result size for later, refused when too large
+		long resultSize = 0;
 		shift = 0;
 		while (true) {
 			int b = deltas[pos++] & 0xFF;
+			if( shift > 56 ) throw new IOException("Invalid result size");
 			resultSize |= (long)(b & 0x7F) << shift;
 			if ((b & 0x80) == 0) break;
 			shift += 7;
 		}
+		if( resultSize > Git.objectLimit() )
+			throw new IOException("Delta result too large: " + resultSize + " bytes, the limit is " + Git.objectLimit());
 
 		// now apply deltas
 		ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -736,12 +755,13 @@ public class ProtocolV1
 			if ((opcode & 0x80) != 0)
 			{
 				// Copy from base
-				int offset = 0, size = 0;
+				long offset = 0;
+				int size = 0;
 
 				if ((opcode & 0x01) != 0) offset |= (deltas[pos++] & 0xFF);
 				if ((opcode & 0x02) != 0) offset |= (deltas[pos++] & 0xFF) << 8;
 				if ((opcode & 0x04) != 0) offset |= (deltas[pos++] & 0xFF) << 16;
-				if ((opcode & 0x08) != 0) offset |= (deltas[pos++] & 0xFF) << 24;
+				if ((opcode & 0x08) != 0) offset |= (deltas[pos++] & 0xFFL) << 24;
 
 				if ((opcode & 0x10) != 0) size |= (deltas[pos++] & 0xFF);
 				if ((opcode & 0x20) != 0) size |= (deltas[pos++] & 0xFF) << 8;
@@ -751,13 +771,17 @@ public class ProtocolV1
 
 				if (offset + size > base.length)
 					throw new IOException("Copy exceeds base length");
+				if (out.size() + size > resultSize)
+					throw new IOException("Result size mismatch");
 
-				out.write(base, offset, size);
+				out.write(base, (int) offset, size);
 			}
 			else
 			{
 				if (pos + opcode > deltas.length)
 					throw new IOException("Unexpected EOF in literal insert");
+				if (out.size() + opcode > resultSize)
+					throw new IOException("Result size mismatch");
 
 				out.write(deltas, pos, opcode);
 				pos += opcode;

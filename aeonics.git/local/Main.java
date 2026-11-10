@@ -37,6 +37,15 @@ public class Main extends Plugin
 			.description("The required token scope for git operations.")
 			.format(Parameter.Format.TEXT)
 			.defaultValue("git"));
+		config.declare(Git.class, new Parameter("objectsize")
+			.summary("Maximum object size")
+			.description("The maximum size in bytes of any git object, declared or decompressed, up to 999999999: a push holding a "
+				+ "larger object is refused, and a stored object larger than the limit can no longer be read.")
+			.format(Parameter.Format.NUMBER)
+			.rule((value) -> value.matches("[1-9][0-9]{0,8}"))
+			.defaultValue(Git.DEFAULT_OBJECT_LIMIT));
+		config.watch(Git.class, "objectsize", (name, value) ->
+			Git.objectLimit(value == null || value.isNull() ? Git.DEFAULT_OBJECT_LIMIT : value.asLong()));
 	}
 
 	private void onRun()
