@@ -85,6 +85,38 @@ public class Operations
 	}
 
 	/**
+	 * Returns the peeled id of each ref that holds an annotated tag: the id of the object the tag finally points to,
+	 * following a tag of a tag.
+	 *
+	 * @param store the storage backend
+	 * @param path the root path of the bare Git repository
+	 * @param refs the refs, as returned by {@link #refs(Storage.Type, String)}
+	 * @return the peeled ids (ref name -> SHA hex), only for the refs to an annotated tag
+	 */
+	public static Map<String, String> peeled(Storage.Type store, String path, Map<String, String> refs)
+	{
+		path = Storage.normalize(path);
+		Map<String, String> peeled = new HashMap<>();
+		synchronized(store)
+		{
+			for( Map.Entry<String, String> ref : refs.entrySet() )
+			{
+				String sha = ref.getValue();
+				Tuple<String, byte[]> object = Bare.object(store, path, sha);
+				if( object == null || !"tag".equals(object.a) ) continue;
+				Set<String> seen = new HashSet<>();
+				while( object != null && "tag".equals(object.a) && seen.add(sha) )
+				{
+					sha = tagTarget(object.b);
+					object = sha == null ? null : Bare.object(store, path, sha);
+				}
+				if( sha != null ) peeled.put(ref.getKey(), sha);
+			}
+		}
+		return peeled;
+	}
+
+	/**
 	 * Pushes refs and objects to the bare Git repository.
 	 *
 	 * @param store the storage backend
@@ -356,6 +388,9 @@ public class Operations
 	}
 
 	/**
+	 * Computes the objects to send for a fetch, without shallow boundaries or depth: see
+	 * {@link #pull(Storage.Type, String, Set, Set, Set, int)} for the wants served.
+	 * <p>
 	 * Minimal set = reachable(wants) minus reachable(haves).
 	 * firstCommon = first commit encountered on any wants-path that belongs to the have-commit closure.
 	 * - Treat only commits (and peeled tag targets) as frontier markers.
@@ -373,17 +408,21 @@ public class Operations
 	 * Computes the objects to send for a fetch, honoring the shallow boundaries of the repository and
 	 * an optional depth requested by the client. The history walk stops at the boundaries, so the parents
 	 * of a boundary commit are never sent.
+	 * <p>
+	 * A want is served when it is the id a ref holds, or a commit reachable from one, as git serves wants over
+	 * http (the refs may move between the advertisement and the fetch). Any other object, a tree or blob that no
+	 * ref holds or an object no ref leads to, is refused, so it is never readable through a fetch.</p>
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
-	 * @param wants the commits requested by the client
+	 * @param wants the objects requested by the client
 	 * @param haves the commits the client already holds
 	 * @param shallows the shallow boundaries the client declares for its own history
 	 * @param depth the number of commits requested from each want, or 0 for the complete history
 	 * @return the sha of the matched "haves" (can be null), the objects to send, and the boundary commits
 	 * among the sent commits that the client must record as shallow
-	 * @throws IllegalArgumentException if a sha is invalid, or if a client with its own shallow boundaries
-	 * requests a depth (deepening a shallow clone is not supported)
+	 * @throws IllegalArgumentException if a sha is invalid, if a want is not served, or if a client with its own
+	 * shallow boundaries requests a depth (deepening a shallow clone is not supported)
 	 */
 	public static Triple<String, List<Tuple<String, byte[]>>, Set<String>> pull(Storage.Type store, String root, Set<String> wants, Set<String> haves, Set<String> shallows, int depth)
 	{
@@ -403,6 +442,20 @@ public class Operations
 		String ack = null;
 		synchronized (store)
 		{
+			// a ref id, or a commit reachable from one: an object no ref leads to stays private
+			Set<String> tips = new HashSet<>(refs(store, root).values());
+			Set<String> others = new HashSet<>(wants);
+			others.removeAll(tips);
+			if( !others.isEmpty() )
+			{
+				Set<String> reachable = reachableCommits(store, root, tips, others);
+				for( String s : others )
+					if( !reachable.contains(s) ) throw new IllegalArgumentException("not our ref " + s);
+			}
+
+			// copied: removeIf below must not change the caller's set
+			haves = new HashSet<>(haves);
+
 			Set<String> boundary = Bare.shallow(store, root);
 			if( depth > 0 )
 			{
@@ -510,6 +563,43 @@ public class Operations
 			boundary.retainAll(delta.keySet());
 			return Triple.of(ack, new ArrayList<>(delta.values()), boundary);
 		}
+	}
+
+	/**
+	 * Collects the commits reachable from the given ids: tags are peeled, then the history is walked through the
+	 * parents that are stored (a shallow history ends at its boundary). The walk stops once every sought commit is
+	 * found.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param tips the ids the walk starts from
+	 * @param sought the commits looked for
+	 * @return the reachable commits found by the walk
+	 */
+	private static Set<String> reachableCommits(Storage.Type store, String root, Set<String> tips, Set<String> sought)
+	{
+		Set<String> seen = new HashSet<>();
+		Set<String> commits = new HashSet<>();
+		Deque<String> work = new ArrayDeque<>(tips);
+		while( !work.isEmpty() )
+		{
+			String sha = work.pop();
+			if( !seen.add(sha) ) continue;
+			Tuple<String, byte[]> object = Bare.object(store, root, sha);
+			if( object == null ) continue;
+			if( "tag".equals(object.a) )
+			{
+				String target = tagTarget(object.b);
+				if( target != null ) work.push(target);
+			}
+			else if( "commit".equals(object.a) )
+			{
+				commits.add(sha);
+				if( commits.containsAll(sought) ) break;
+				work.addAll(Bare.parseCommitHeaders(object.b).b);
+			}
+		}
+		return commits;
 	}
 
 	/**

@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -253,7 +254,8 @@ public class GitEndpoints
 								}
 								catch(IllegalStateException e) { throw new HttpException(400, "Repository HEAD is not a valid symbolic ref"); }
 
-								pack = ProtocolV2.encodeLsRefsResponse(refs, symrefs, peelArg, prefixes, headBranch, ProtocolV2.decodeLsRefsUnborn(upload));
+								Map<String, String> peeled = peelArg ? Operations.peeled(store, repoRoot, refs) : Collections.emptyMap();
+								pack = ProtocolV2.encodeLsRefsResponse(refs, peeled, symrefs, peelArg, prefixes, headBranch, ProtocolV2.decodeLsRefsUnborn(upload));
 							}
 							else if( "fetch".equals(command) )
 							{
