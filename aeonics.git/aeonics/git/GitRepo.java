@@ -49,12 +49,11 @@ public class GitRepo extends Item<GitRepo.Type>
 
 		/**
 		 * Returns the default branch name.
-		 * @return the branch name, defaults to "main"
+		 * @return the branch name
 		 */
 		public String branch()
 		{
-			String b = valueOf("branch").asString();
-			return (b == null || b.isEmpty()) ? "main" : b;
+			return valueOf("branch").asString();
 		}
 
 		/**
@@ -66,6 +65,18 @@ public class GitRepo extends Item<GitRepo.Type>
 		 * @return a status message to send back to the git client
 		 */
 		public String onPush(Map<String, Tuple<String, String>> refs, Set<Triple<String, byte[], byte[]>> affectedFiles) { return ""; }
+	}
+
+	/**
+	 * Tells whether a value is a valid branch name for the {@code branch} setting.
+	 *
+	 * @param value the setting value
+	 * @return true if it follows the git ref name rule
+	 */
+	private static boolean isBranchName(String value)
+	{
+		try { Git.refName(value); return true; }
+		catch(IllegalArgumentException e) { return false; }
 	}
 
 	protected Class<? extends GitRepo.Type> defaultTarget() { return GitRepo.Type.class; }
@@ -82,12 +93,16 @@ public class GitRepo extends Item<GitRepo.Type>
 				.summary("Root path")
 				.description("The root path in the storage.")
 				.format(Parameter.Format.TEXT)
-				.optional(false))
+				.optional(false)
+				.bindable(false))
 			.add(new Parameter("branch")
 				.summary("Default branch")
-				.description("The default branch name.")
+				.description("The default branch name: the branch a push is applied from, and the one its owner creates the "
+					+ "repository with. It follows the git ref name rule.")
 				.format(Parameter.Format.TEXT)
-				.optional(true)
+				.rule(GitRepo::isBranchName)
+				.optional(false)
+				.bindable(false)
 				.defaultValue("main"))
 			.add(new Relationship("storage")
 				.category(Storage.class)

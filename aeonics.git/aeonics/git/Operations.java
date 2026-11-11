@@ -30,26 +30,29 @@ import aeonics.util.Tuples.Tuple;
 public class Operations
 {
 	/**
-	 * Initializes a new bare Git repository
+	 * Initializes an empty bare repository whose HEAD names the given branch, unborn until the first commit.
 	 *
 	 * @param store the storage backend
 	 * @param path the root path of the bare Git repository
+	 * @param branch the default branch, the one HEAD names
+	 * @throws IllegalStateException if the repository is already initialized
+	 * @throws IllegalArgumentException if the branch name does not follow the ref name rule
 	 */
-	public static void init(Storage.Type store, String path)
+	public static void init(Storage.Type store, String path, String branch)
 	{
+		Git.refName(branch);
 		path = Storage.normalize(path);
 		synchronized( store )
 		{
-			path = Storage.normalize(path);
 			if( store.containsEntry(path + "/HEAD") )
 				throw new IllegalStateException("Repository already initialized");
 
-			store.put(path + "/HEAD", "ref: refs/heads/main\n");
+			store.put(path + "/HEAD", "ref: refs/heads/" + branch + "\n");
 			store.put(path + "/config", "[core]\n"
 				+ "\trepositoryformatversion = 0\n"
 				+ "\tfilemode = true\n"
 				+ "\tbare = true\n");
-			store.put(path + "/refs/heads/main", "0000000000000000000000000000000000000000");
+			store.put(path + "/refs/heads/" + branch, "0000000000000000000000000000000000000000");
 		}
 	}
 
@@ -117,7 +120,8 @@ public class Operations
 	}
 
 	/**
-	 * Pushes refs and objects to the bare Git repository.
+	 * Pushes refs and objects to the bare Git repository. A push never deletes the branch HEAD names, as git refuses
+	 * it by default.
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
@@ -153,6 +157,9 @@ public class Operations
 				// client expected it to hold an object of the repository: then it changed since the client read it
 				if( "0000000000000000000000000000000000000000".equals(newSha) )
 				{
+					// as git refuses it by default: the next clone would check out nothing
+					if( ref.equals("refs/heads/" + Git.headBranch(store.getString(root + "/HEAD"))) )
+						throw new IllegalStateException("Deletion of the current branch prohibited: " + ref);
 					String path = root + "/" + ref;
 					if( !store.containsEntry(path) )
 					{
@@ -372,14 +379,17 @@ public class Operations
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
+	 * @param branch the default branch of the new repository, the one HEAD names
+	 * @throws IllegalArgumentException if the branch name does not follow the ref name rule (nothing is removed)
 	 */
-	public static void reset(Storage.Type store, String root)
+	public static void reset(Storage.Type store, String root, String branch)
 	{
+		Git.refName(branch);
 		root = Storage.normalize(root);
 		synchronized( store )
 		{
 			store.remove(root);
-			init(store, root);
+			init(store, root, branch);
 		}
 	}
 
