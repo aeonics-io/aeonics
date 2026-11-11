@@ -31,7 +31,8 @@ import aeonics.util.Tuples.Tuple;
 public class ProtocolV1
 {
 	/**
-	 * Encodes the advertised Git refs according to the Smart HTTP protocol.
+	 * Encodes the advertised Git refs according to the Smart HTTP protocol, without shallow boundaries, HEAD branch
+	 * or peeled lines.
 	 *
 	 * @param service the requested service ("git-upload-pack" or "git-receive-pack")
 	 * @param refs the refs to advertise (ref name -> object SHA)
@@ -46,7 +47,8 @@ public class ProtocolV1
 	 * Encodes the refs advertisement of a repository that may be shallow. The upload service advertises the
 	 * shallow boundaries so that the client records them, and the branch HEAD points to so that a clone checks
 	 * out that branch, even before it has any commit. The receive service asks the client not to send
-	 * a thin pack, whose delta bases could be objects that are no longer stored past the boundaries.
+	 * a thin pack, whose delta bases could be objects that are no longer stored past the boundaries. No peeled line
+	 * is listed: see {@link #encodeRefsResponse(String, Map, Map, Set, String)}.
 	 *
 	 * @param service the requested service ("git-upload-pack" or "git-receive-pack")
 	 * @param refs the refs to advertise (ref name -> object SHA)
@@ -55,6 +57,23 @@ public class ProtocolV1
 	 * @return the full packet-line encoded response
 	 */
 	public static byte[] encodeRefsResponse(String service, Map<String, String> refs, Set<String> shallow, String headBranch)
+	{
+		return encodeRefsResponse(service, refs, Collections.emptyMap(), shallow, headBranch);
+	}
+
+	/**
+	 * Encodes the refs advertisement, the upload service following each ref to an annotated tag with its peeled line
+	 * {@code <id> <ref>^{}}, as git does.
+	 *
+	 * @param service the requested service ("git-upload-pack" or "git-receive-pack")
+	 * @param refs the refs to advertise (ref name -> object SHA)
+	 * @param peeled the peeled id of each ref to an annotated tag (ref name -> SHA hex), see
+	 *               {@link Operations#peeled(aeonics.entity.Storage.Type, String, Map)}
+	 * @param shallow the shallow boundary commits of the repository
+	 * @param headBranch the branch HEAD points to (e.g. {@code "main"}), or null
+	 * @return the full packet-line encoded response
+	 */
+	public static byte[] encodeRefsResponse(String service, Map<String, String> refs, Map<String, String> peeled, Set<String> shallow, String headBranch)
 	{
 		try
 		{
@@ -83,6 +102,8 @@ public class ProtocolV1
 
 				writePktLine(out, line);
 				first = false;
+				if( service.equals("git-upload-pack") && peeled.containsKey(name) )
+					writePktLine(out, peeled.get(name) + " " + name + "^{}");
 			}
 
 			// Empty repository: capabilities are carried by a placeholder ref

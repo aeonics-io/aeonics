@@ -250,8 +250,9 @@ public class ProtocolV2
 	 *   <li>each ref line is {@code <sha> <refname>}; with {@code symrefs}, HEAD carries
 	 *       {@code symref-target:refs/heads/<headBranch>}; with {@code peel}, a ref to an annotated tag carries
 	 *       {@code peeled:<id>}, the id of the object the tag finally points to;</li>
-	 *   <li>with {@code unborn}, a HEAD pointing to a branch without commits is listed as {@code unborn HEAD}, so
-	 *       that a clone of an empty repository checks out that branch.</li>
+	 *   <li>with {@code unborn} and {@code symrefs}, a HEAD pointing to a branch without commits is listed as
+	 *       {@code unborn HEAD}, so that a clone of an empty repository checks out that branch; git lists nothing
+	 *       for it without {@code symrefs}.</li>
 	 * </ul>
 	 *
 	 * @param refs       the refs to advertise (ref name -> SHA hex)
@@ -289,8 +290,8 @@ public class ProtocolV2
 			}
 
 			boolean headPrefixAllowed = prefixes.isEmpty() || prefixes.stream().anyMatch("HEAD"::startsWith);
-			if( unborn && headPrefixAllowed && !refs.containsKey("HEAD") && headBranch != null && !headBranch.isEmpty() )
-				ProtocolV1.writePktLine(out, "unborn HEAD" + (symrefs ? " symref-target:refs/heads/" + headBranch : ""));
+			if( unborn && symrefs && headPrefixAllowed && !refs.containsKey("HEAD") && headBranch != null && !headBranch.isEmpty() )
+				ProtocolV1.writePktLine(out, "unborn HEAD symref-target:refs/heads/" + headBranch);
 
 			ProtocolV1.writeFlush(out);
 			return out.toByteArray();

@@ -186,7 +186,8 @@ public class GitEndpoints
 							headBranch = Git.headBranch(store.getString(repoRoot + "/HEAD"));
 						}
 						catch(IllegalStateException e) { throw new HttpException(400, "Repository HEAD is not a valid symbolic ref"); }
-						pack = ProtocolV1.encodeRefsResponse(service, refs, Bare.shallow(store, repoRoot), headBranch);
+						Map<String, String> peeled = service.equals("git-upload-pack") ? Operations.peeled(store, repoRoot, refs) : Collections.emptyMap();
+						pack = ProtocolV1.encodeRefsResponse(service, refs, peeled, Bare.shallow(store, repoRoot), headBranch);
 					}
 
 					return Data.map()

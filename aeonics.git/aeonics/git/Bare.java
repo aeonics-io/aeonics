@@ -1060,9 +1060,9 @@ public class Bare
 
 	/**
 	 * Decodes the content of the binary tree format, with the {@code git fsck} checks on entry names and order: every
-	 * entry name is valid (see {@link #checkEntryName(byte[])}), no two entries share a name, and the entries are
-	 * sorted by name bytes, a directory comparing as its name followed by {@code /}. Every name is valid UTF-8 and is
-	 * read as the text it encodes.
+	 * entry name is valid (see {@link #checkEntryName(byte[])}), no entry points to the null id, no two entries share
+	 * a name, and the entries are sorted by name bytes, a directory comparing as its name followed by {@code /}. Every
+	 * name is valid UTF-8 and is read as the text it encodes.
 	 *
 	 * @param data the tree binary content (inflated, without header)
 	 * @return the list of entries in the tree.
@@ -1102,6 +1102,8 @@ public class Bare
 			// =========== PARSE FILE SHA
 			if( i + 20 > data.length) throw new IllegalArgumentException("Corrupted tree object");
 			String sha = sha2hex(data, i);
+			if( sha.equals("0000000000000000000000000000000000000000") )
+				throw new IllegalArgumentException("Tree entry pointing to the null id: " + entryName);
 			i += 20;
 
 			// =========== CHECK ORDER: by name bytes, a directory comparing as its name followed by '/'
@@ -1120,9 +1122,10 @@ public class Bare
 	}
 
 	/**
-	 * Refuses a tree entry name that git refuses: an empty name, {@code .}, {@code ..}, a name holding {@code /},
-	 * and any name a file system may resolve to {@code .git} (see {@link #isNtfsDotGit(byte[])} and
-	 * {@link #isHfsDotGit(byte[])}). Names that only start with {@code .git}, such as {@code .gitignore}, are valid.
+	 * Refuses a tree entry name that git refuses: an empty name, a name longer than 4096 bytes, {@code .}, {@code ..},
+	 * a name holding {@code /}, and any name a file system may resolve to {@code .git} (on Windows, see
+	 * {@link #isNtfsDotGit(byte[])}; on macOS, once the code points it ignores are removed). Names that only start
+	 * with {@code .git}, such as {@code .gitignore}, are valid.
 	 *
 	 * @param name the raw entry name
 	 * @throws IllegalArgumentException if the name is refused
@@ -1131,9 +1134,10 @@ public class Bare
 	{
 		String text = new String(name, StandardCharsets.ISO_8859_1);
 		if( name.length == 0 ) throw new IllegalArgumentException("Empty tree entry name");
+		if( name.length > 4096 ) throw new IllegalArgumentException("Tree entry name longer than 4096 bytes");
 		if( text.equals(".") || text.equals("..") ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
 		if( text.indexOf('/') >= 0 ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
-		if( isNtfsDotGit(name) || isHfsDotGit(name) ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
+		if( isNtfsDotGit(name) || SpecialNames.isHfsDot(name, "git") ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
 	}
 
 	/**
@@ -1185,34 +1189,13 @@ public class Bare
 	}
 
 	/**
-	 * Tells whether macOS may resolve a name to {@code .git}, as git checks it: the name is {@code .git} in any case
-	 * once the code points HFS+ ignores are removed (U+200C to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF).
-	 * The name is read as UTF-8; an invalid sequence ends it, as git reads it.
-	 *
-	 * @param name the raw entry name
-	 * @return true if the name resolves to {@code .git} on macOS
-	 */
-	private static boolean isHfsDotGit(byte[] name)
-	{
-		int[] pos = { 0 };
-		if( nextHfsChar(name, pos) != '.' ) return false;
-		for( char expected : new char[] { 'g', 'i', 't' } )
-		{
-			int c = nextHfsChar(name, pos);
-			if( c > 127 || Character.toLowerCase(c) != expected ) return false;
-		}
-		int c = nextHfsChar(name, pos);
-		return c == 0 || c == '/';
-	}
-
-	/**
 	 * Reads the next UTF-8 code point that HFS+ does not ignore.
 	 *
 	 * @param name the raw name
 	 * @param pos the read position, moved past the code point
 	 * @return the code point, or 0 at the end of the name or on an invalid sequence
 	 */
-	private static int nextHfsChar(byte[] name, int[] pos)
+	static int nextHfsChar(byte[] name, int[] pos)
 	{
 		while( pos[0] < name.length )
 		{
