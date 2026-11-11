@@ -160,6 +160,27 @@ public class ProtocolV1
 	}
 
 	/**
+	 * Writes data on a side-band channel, split into frames of at most 65515 data bytes (4 length bytes, 1 band
+	 * byte and the data make at most the 65520 bytes of a pkt-line).
+	 *
+	 * @param out the output stream
+	 * @param band the side-band channel: 1 data, 2 progress, 3 fatal error
+	 * @param data the data
+	 * @throws IOException if the data cannot be written
+	 */
+	static void writeSideBand(OutputStream out, int band, byte[] data) throws IOException
+	{
+		for( int at = 0; at < data.length; at += 65515 )
+		{
+			int size = Math.min(65515, data.length - at);
+			byte[] frame = new byte[size + 1];
+			frame[0] = (byte) band;
+			System.arraycopy(data, at, frame, 1, size);
+			writePktLine(out, frame);
+		}
+	}
+
+	/**
 	 * Reads an object id of a request line: 40 hexadecimal digits in either case, read as the lowercase id.
 	 *
 	 * @param value the id as sent
@@ -663,7 +684,8 @@ public class ProtocolV1
 	}
 
 	/**
-	 * Encodes a list of Git refs status as a packfile receive response.
+	 * Encodes a list of Git refs status as a packfile receive response: the message on band 2, the report-status
+	 * pkt-lines on band 1, each split into side-band frames of at most 65515 bytes.
 	 *
 	 * @param refs the list of refs
 	 * @param message custom success message
@@ -676,32 +698,17 @@ public class ProtocolV1
 
 		try( ByteArrayOutputStream out = new ByteArrayOutputStream() )
 		{
-			byte[] chunk = null;
+			// the message on band 2, shown by the client as remote output
+			writeSideBand(out, 2, message.getBytes(StandardCharsets.UTF_8));
 
-			// ======== WRITE COMMENTS ON BAND 2
-			byte[] msgBytes = message.getBytes(StandardCharsets.UTF_8);
-			int offset = 0;
-			while( offset < msgBytes.length )
-			{
-				int chunkSize = Math.min(65515, msgBytes.length - offset); // 4 length + 1 band + data <= 65520
-				chunk = new byte[chunkSize + 1];
-				chunk[0] = 2; // Band 2 = status
-				System.arraycopy(msgBytes, offset, chunk, 1, chunkSize);
-				writePktLine(out, chunk);
-				offset += chunkSize;
-			}
-
-			// =========== WRITE STATUS ON BAND 1 as a single line string that contains other pkt-lines
+			// the status on band 1: its own pkt-lines, ending with their flush
 			try( ByteArrayOutputStream status = new ByteArrayOutputStream() )
 			{
-				status.write(1);
 				writePktLine(status, "unpack ok");
 				for( String ref : refs.keySet() )
 					writePktLine(status, "ok " + ref);
 				writeFlush(status);
-				status.write('\n');
-
-				writePktLine(out, status.toByteArray());
+				writeSideBand(out, 1, status.toByteArray());
 			}
 
 			writeFlush(out);
@@ -727,19 +734,8 @@ public class ProtocolV1
 
 		try( ByteArrayOutputStream out = new ByteArrayOutputStream() )
 		{
-			byte[] msgBytes = message.getBytes(StandardCharsets.UTF_8);
-			int offset = 0;
-
-			while( offset < msgBytes.length )
-			{
-				int chunkSize = Math.min(65515, msgBytes.length - offset); // 4 length + 1 band + data <= 65520
-				byte[] chunk = new byte[chunkSize + 1];
-				chunk[0] = 3; // Band 3 = fatal error
-				System.arraycopy(msgBytes, offset, chunk, 1, chunkSize);
-				writePktLine(out, chunk);
-				offset += chunkSize;
-			}
-
+			// band 3 = fatal error
+			writeSideBand(out, 3, message.getBytes(StandardCharsets.UTF_8));
 			writeFlush(out);
 			return out.toByteArray();
 		}
