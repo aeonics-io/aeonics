@@ -133,6 +133,10 @@ public class Operations
 		root = Storage.normalize(root);
 		synchronized (store)
 		{
+			Map<String, Tuple<String, byte[]>> received = new HashMap<>();
+			for( Tuple<String, byte[]> obj : objects )
+				received.put(hash(obj.a, obj.b), obj);
+
 			// the refs deleted by this push take no place: deleting a and creating a/b in one push is accepted
 			Set<String> deleted = new HashSet<>();
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
@@ -163,7 +167,7 @@ public class Operations
 					String path = root + "/" + ref;
 					if( !store.containsEntry(path) )
 					{
-						if( oldSha != null && oldSha.matches("[a-f0-9]{40}") && store.containsEntry(Bare.sha2path(root, oldSha)) )
+						if( oldSha != null && oldSha.matches("[a-f0-9]{40}") && (received.containsKey(oldSha) || store.containsEntry(Bare.sha2path(root, oldSha))) )
 							throw new IllegalStateException("Version mismatch. Pull for updates first");
 						continue;
 					}
@@ -211,7 +215,11 @@ public class Operations
 					}
 					case "tree":
 					{
-						Bare.decodeTree(obj.b);
+						for( Bare.TreeEntry entry : Bare.decodeTree(obj.b) )
+						{
+							if( SpecialNames.isGitmodules(entry.name.getBytes(StandardCharsets.UTF_8)) )
+								throw new IllegalArgumentException("Submodules are not supported: " + entry.name);
+						}
 						break;
 					}
 					case "tag":
@@ -230,9 +238,6 @@ public class Operations
 			// Connectivity pass: the client assumes this repository holds the complete history of the refs it
 			// advertised, which is no longer true past a shallow boundary. Stored trees are always complete,
 			// so only the received objects need to be checked. Commit parents may be missing (shallow pusher).
-			Map<String, Tuple<String, byte[]>> received = new HashMap<>();
-			for( Tuple<String, byte[]> obj : objects )
-				received.put(hash(obj.a, obj.b), obj);
 			for( Tuple<String, byte[]> obj : received.values() )
 			{
 				List<String> references = new ArrayList<>();
@@ -240,7 +245,7 @@ public class Operations
 				else if( "tag".equals(obj.a) ) references.add(tagTarget(obj.b));
 				else if( "tree".equals(obj.a) )
 					for( Bare.TreeEntry entry : Bare.decodeTree(obj.b) )
-						if( !entry.mode.equals("160000") ) references.add(entry.sha); // submodule commits are not stored
+						references.add(entry.sha);
 
 				for( String sha : references )
 					if( sha == null || (!received.containsKey(sha) && !store.containsEntry(Bare.sha2path(root, sha))) )
