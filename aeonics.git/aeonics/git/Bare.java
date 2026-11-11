@@ -33,7 +33,8 @@ import aeonics.util.Tuples.Tuple;
 /**
  * A bare repository contains no working directory and consists only of Git's internal data:
  * <ul>
- *   <li><b>HEAD</b> - points to the default branch (e.g. {@code refs/heads/main}). This is static and never changes.</li>
+ *   <li><b>HEAD</b> - points to the default branch (e.g. {@code refs/heads/main}). It only changes when that branch is
+ *       renamed, and it may name a branch that does not exist (unborn, or removed).</li>
  *   <li><b>objects/</b> - stores all Git objects: blobs (files), trees (directories), and commits.</li>
  *   <li><b>refs/</b> - contains named references to objects:
  *	 <ul>
@@ -657,16 +658,24 @@ public class Bare
 	}
 
 	/**
-	 * Renames a branch.
+	 * Renames a branch. When HEAD names that branch, HEAD follows it, as {@code git branch -m} does.
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
 	 * @param oldName the current branch name
 	 * @param newName the new branch name
+	 * @throws IllegalArgumentException if a name is invalid, the branch does not exist or the new name is taken
+	 * @throws IllegalStateException if HEAD is not a symbolic ref to a branch (nothing is renamed)
 	 */
 	public static void renameBranch(Storage.Type store, String root, String oldName, String newName)
 	{
-		renameRef(store, Storage.normalize(root), "refs/heads/", "refs/tags/", oldName, newName);
+		String base = Storage.normalize(root);
+		synchronized(store)
+		{
+			boolean head = Git.headBranch(store.getString(base + "/HEAD")).equals(oldName);
+			renameRef(store, base, "refs/heads/", "refs/tags/", oldName, newName);
+			if( head ) store.put(base + "/HEAD", "ref: refs/heads/" + newName + "\n");
+		}
 	}
 
 	/**
