@@ -74,35 +74,56 @@ public class Bare
 	}
 
 	/**
-	 * Returns the list of branches in a bare Git repository.
+	 * Returns the list of branches in a bare Git repository, names holding a slash ({@code feature/foo}) included.
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
-	 * @return a list of branch names
+	 * @return the sorted branch names
 	 */
 	public static List<String> branches(Storage.Type store, String root)
 	{
-		root = Storage.normalize(root);
-		String path = root + "/refs/heads";
-		return store.tree(path).stream()
-			.filter(name -> !name.endsWith("/")) // skip directories
+		return refNames(store, Storage.normalize(root) + "/refs/heads");
+	}
+
+	/**
+	 * Returns the list of tags in a bare Git repository, names holding a slash included.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @return the sorted tag names
+	 */
+	public static List<String> tags(Storage.Type store, String root)
+	{
+		return refNames(store, Storage.normalize(root) + "/refs/tags");
+	}
+
+	/**
+	 * Lists the refs stored below a namespace folder, at any depth, as names relative to it.
+	 *
+	 * @param store the storage backend
+	 * @param path the namespace folder ({@code <root>/refs/heads} or {@code <root>/refs/tags})
+	 * @return the sorted names
+	 */
+	private static List<String> refNames(Storage.Type store, String path)
+	{
+		return store.list(path).stream()
+			.filter(file -> isBelow(path, file))
+			.map(file -> Storage.relativize(path, file))
+			.sorted()
 			.collect(Collectors.toList());
 	}
 
 	/**
-	 * Returns the list of tags in a bare Git repository.
+	 * Tells whether a path listed by the store is strictly below a folder, on a segment boundary.
 	 *
-	 * @param store the storage backend
-	 * @param root the root path of the bare Git repository
-	 * @return a list of branch names
+	 * @param folder the folder
+	 * @param path the listed path
+	 * @return true if the path is below the folder
 	 */
-	public static List<String> tags(Storage.Type store, String root)
+	private static boolean isBelow(String folder, String path)
 	{
-		root = Storage.normalize(root);
-		String path = root + "/refs/tags";
-		return store.tree(path).stream()
-			.filter(name -> !name.endsWith("/")) // skip directories
-			.collect(Collectors.toList());
+		String relative = Storage.relativize(folder, path);
+		return !relative.isEmpty() && !relative.equals(Storage.normalize(path));
 	}
 
 	/**
@@ -489,18 +510,78 @@ public class Bare
 	 * or one of its parent folders is already a ref (e.g. {@code feature} and {@code feature/foo}).
 	 *
 	 * @param store the storage backend
-	 * @param root the root path of the bare Git repository
+	 * @param root the normalized root path of the bare Git repository
 	 * @param prefix the ref namespace, {@code "refs/heads/"} or {@code "refs/tags/"}
 	 * @param name the valid branch or tag name, without the namespace
 	 * @throws IllegalArgumentException if the ref conflicts with an existing ref
 	 */
 	static void refConflict(Storage.Type store, String root, String prefix, String name)
 	{
-		if( store.containsPath(root + "/" + prefix + name) )
-			throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with the refs below it");
+		refConflict(store, root, prefix, name, Collections.emptySet());
+	}
+
+	/**
+	 * Refuses a new ref that would be both a file and a folder in the store, ignoring the refs about to be deleted
+	 * in the same operation (a push deleting {@code a} and creating {@code a/b}, a rename from {@code a} to
+	 * {@code a/b}). Only refs count: an empty folder is no conflict.
+	 *
+	 * @param store the storage backend
+	 * @param root the normalized root path of the bare Git repository
+	 * @param prefix the ref namespace, {@code "refs/heads/"} or {@code "refs/tags/"}
+	 * @param name the valid branch or tag name, without the namespace
+	 * @param deleted the full names of the refs deleted in the same operation ({@code refs/heads/a})
+	 * @throws IllegalArgumentException if the ref conflicts with an existing ref
+	 */
+	static void refConflict(Storage.Type store, String root, String prefix, String name, Set<String> deleted)
+	{
+		String path = root + "/" + prefix + name;
+		for( String below : store.list(path) )
+			if( isBelow(path, below) && !deleted.contains(Storage.relativize(root, below)) )
+				throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with the refs below it");
 		for( int i = name.indexOf('/'); i > 0; i = name.indexOf('/', i + 1) )
-			if( store.containsEntry(root + "/" + prefix + name.substring(0, i)) )
-				throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with ref " + prefix + name.substring(0, i));
+		{
+			String parent = prefix + name.substring(0, i);
+			if( store.containsEntry(root + "/" + parent) && !deleted.contains(parent) )
+				throw new IllegalArgumentException("Ref " + prefix + name + " conflicts with ref " + parent);
+		}
+	}
+
+	/**
+	 * Writes a ref. An empty folder left at its place (by a deletion that could not clean it up) is removed first:
+	 * a file cannot be written over a folder.
+	 *
+	 * @param store the storage backend
+	 * @param root the normalized root path of the bare Git repository
+	 * @param ref the full ref name ({@code refs/heads/a})
+	 * @param sha the id the ref holds
+	 */
+	static void writeRef(Storage.Type store, String root, String ref, String sha)
+	{
+		String path = root + "/" + ref;
+		if( store.containsPath(path) && store.list(path).isEmpty() ) store.remove(path);
+		store.put(path, sha);
+	}
+
+	/**
+	 * Deletes a ref, then the folders of its name it leaves empty, up to its namespace: a ref name holding a slash is
+	 * a folder in a file store, and an empty folder left behind would take the place of a later ref of that name.
+	 *
+	 * @param store the storage backend
+	 * @param root the normalized root path of the bare Git repository
+	 * @param ref the full ref name ({@code refs/heads/a/b})
+	 */
+	static void deleteRef(Storage.Type store, String root, String ref)
+	{
+		// the removal is recursive: never remove a folder of refs
+		if( !store.containsEntry(root + "/" + ref) ) return;
+		store.remove(root + "/" + ref);
+		for( int i = ref.lastIndexOf('/'); i > 0; i = ref.lastIndexOf('/', i - 1) )
+		{
+			String parent = ref.substring(0, i);
+			if( parent.equals("refs/heads") || parent.equals("refs/tags") ) break;
+			if( !store.containsPath(root + "/" + parent) || !store.list(root + "/" + parent).isEmpty() ) break;
+			store.remove(root + "/" + parent);
+		}
 	}
 
 	/**
@@ -535,7 +616,7 @@ public class Bare
 
 			String sha = latestCommit(store, root, ref);
 			if( sha == null ) sha = "0000000000000000000000000000000000000000";
-			store.put(root + "/refs/heads/" + name, sha);
+			writeRef(store, root, "refs/heads/" + name, sha);
 		}
 	}
 
@@ -571,7 +652,7 @@ public class Bare
 
 			String sha = latestCommit(store, root, ref);
 			if( sha == null ) throw new IllegalArgumentException("Nothing to tag. Commit something first.");
-			store.put(root + "/refs/tags/" + name, sha);
+			writeRef(store, root, "refs/tags/" + name, sha);
 		}
 	}
 
@@ -585,11 +666,7 @@ public class Bare
 	 */
 	public static void renameBranch(Storage.Type store, String root, String oldName, String newName)
 	{
-		synchronized(store)
-		{
-			createBranch(store, root, newName, oldName);
-			removeBranch(store, root, oldName);
-		}
+		renameRef(store, Storage.normalize(root), "refs/heads/", "refs/tags/", oldName, newName);
 	}
 
 	/**
@@ -602,10 +679,49 @@ public class Bare
 	 */
 	public static void renameTag(Storage.Type store, String root, String oldName, String newName)
 	{
+		renameRef(store, Storage.normalize(root), "refs/tags/", "refs/heads/", oldName, newName);
+	}
+
+	/**
+	 * Renames a ref within its namespace, keeping the id it holds as is (an annotated tag stays the tag object).
+	 * The old ref is deleted before the new one is written, so a rename from {@code a} to {@code a/b} works; it is
+	 * written back when the new one cannot be. Renaming a ref to its own name changes nothing.
+	 *
+	 * @param store the storage backend
+	 * @param root the normalized root path of the bare Git repository
+	 * @param prefix the namespace of the ref
+	 * @param other the other namespace, whose names must stay distinct
+	 * @param oldName the current name
+	 * @param newName the new name
+	 */
+	private static void renameRef(Storage.Type store, String root, String prefix, String other, String oldName, String newName)
+	{
+		Git.refName(oldName);
+		Git.refName(newName);
 		synchronized(store)
 		{
-			createTag(store, root, newName, oldName);
-			removeTag(store, root, oldName);
+			String from = prefix + oldName;
+			if( !store.containsEntry(root + "/" + from) )
+				throw new IllegalArgumentException("Invalid ref: " + oldName);
+			if( oldName.equals(newName) ) return;
+			if( store.containsEntry(root + "/" + prefix + newName) )
+				throw new IllegalArgumentException("Duplicate name: " + newName);
+			if( store.containsEntry(root + "/" + other + newName) )
+				throw new IllegalArgumentException("A branch and a tag cannot share the name " + newName);
+			refConflict(store, root, prefix, newName, Set.of(from));
+
+			String sha = store.getString(root + "/" + from).trim();
+			try
+			{
+				deleteRef(store, root, from);
+				writeRef(store, root, prefix + newName, sha);
+			}
+			catch(RuntimeException e)
+			{
+				try { if( !store.containsEntry(root + "/" + from) ) writeRef(store, root, from, sha); }
+				catch(RuntimeException x) { e.addSuppressed(x); }
+				throw e;
+			}
 		}
 	}
 
@@ -622,9 +738,7 @@ public class Bare
 		Git.refName(name);
 		synchronized(store)
 		{
-			// the removal is recursive: never remove a folder of refs
-			if( store.containsEntry(root + "/refs/heads/" + name) )
-				store.remove(root + "/refs/heads/" + name);
+			deleteRef(store, root, "refs/heads/" + name);
 		}
 	}
 
@@ -641,9 +755,7 @@ public class Bare
 		Git.refName(name);
 		synchronized(store)
 		{
-			// the removal is recursive: never remove a folder of refs
-			if( store.containsEntry(root + "/refs/tags/" + name) )
-				store.remove(root + "/refs/tags/" + name);
+			deleteRef(store, root, "refs/tags/" + name);
 		}
 	}
 
