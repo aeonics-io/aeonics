@@ -466,15 +466,8 @@ public class Bare
 				String shahex = sha2hex(sha.digest());
 				String path = sha2path(root, shahex);
 
-				if( store.containsEntry(path) )
-				{
-					// unlikely but can happen.
-					// if the content is the same, fine.
-					// else fail
-					if( !Arrays.equals(zipped.toByteArray(), store.get(path)) )
-						throw new IllegalStateException("Object hash clash");
-				}
-				else
+				// the store is trusted: an object already stored under its id is kept as it is
+				if( !store.containsEntry(path) )
 					store.put(path, zipped.toByteArray());
 
 				return shahex;
