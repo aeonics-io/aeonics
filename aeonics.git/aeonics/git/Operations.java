@@ -73,7 +73,7 @@ public class Operations
 			{
 				String sha = store.getString(file).trim();
 				if( !"0000000000000000000000000000000000000000".equals(sha) )
-					refs.put(file.substring(path.length()+1), sha);
+					refs.put(Storage.relativize(path, file), sha);
 			}
 
 			String headSha = refs.get("refs/heads/" + Git.headBranch(store.getString(path + "/HEAD")));
@@ -126,8 +126,14 @@ public class Operations
 	 */
 	public static void push(Storage.Type store, String root, Map<String, Tuple<String, String>> refs, List<Tuple<String, byte[]>> objects)
 	{
+		root = Storage.normalize(root);
 		synchronized (store)
 		{
+			// the refs deleted by this push take no place: deleting a and creating a/b in one push is accepted
+			Set<String> deleted = new HashSet<>();
+			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
+				if( "0000000000000000000000000000000000000000".equals(entry.getValue().b) ) deleted.add(entry.getKey());
+
 			// Defensive pass: validate all ref updates before writing anything
 			List<String> written = new ArrayList<>();
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
@@ -164,7 +170,7 @@ public class Operations
 					throw new IllegalArgumentException("Invalid SHA: " + newSha);
 
 				// a ref cannot be both a file and a folder, neither in the store nor among the refs of this push
-				Bare.refConflict(store, root, prefix, name);
+				Bare.refConflict(store, root, prefix, name, deleted);
 				for( String other : written )
 					if( other.startsWith(ref + "/") || ref.startsWith(other + "/") )
 						throw new IllegalArgumentException("Ref " + ref + " conflicts with ref " + other);
@@ -268,22 +274,12 @@ public class Operations
 			}
 			if( shallow ) Bare.shallow(store, root, boundary);
 
-			// Apply ref updates
+			// Apply ref updates: deletions first, so that their names are free for the refs created after
+			for( String ref : deleted )
+				Bare.deleteRef(store, root, ref);
 			for( Map.Entry<String, Tuple<String, String>> entry : refs.entrySet() )
-			{
-				String ref = entry.getKey();
-				String newSha = entry.getValue().b;
-				String path = root + "/" + ref;
-
-				if( "0000000000000000000000000000000000000000".equals(newSha) )
-				{
-					// the removal is recursive: never remove a folder of refs
-					if( store.containsEntry(path) ) store.remove(path);
-					continue;
-				}
-
-				store.put(path, newSha);
-			}
+				if( !deleted.contains(entry.getKey()) )
+					Bare.writeRef(store, root, entry.getKey(), entry.getValue().b);
 		}
 	}
 
@@ -359,7 +355,7 @@ public class Operations
 			String objects = base + "/objects/";
 			for( String file : new ArrayList<>(store.list(objects)) )
 			{
-				String sha = file.substring(objects.length()).replace("/", "");
+				String sha = Storage.relativize(objects, file).replace("/", "");
 				if( sha.matches("[a-f0-9]{40}") && !keep.contains(sha) )
 				{
 					store.remove(file);
