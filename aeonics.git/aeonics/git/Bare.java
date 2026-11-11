@@ -4,13 +4,17 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -770,7 +774,8 @@ public class Bare
 
 	/**
 	 * Creates a new commit in the specified branch (or HEAD) for the specified file.
-	 * If the file already exists, its content is updated, else it is created.
+	 * If the file already exists, its content is updated (its mode is kept), else it is created with the missing
+	 * directories.
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
@@ -779,24 +784,18 @@ public class Bare
 	 * @param author the author attributions
 	 * @param message the commit message
 	 * @param branch the target branch (null or empty implies HEAD)
+	 * @throws IllegalArgumentException if the path is empty or holds an invalid name, is an existing directory, or
+	 * lies under an existing file (nothing is committed)
 	 */
 	public static void createFile(Storage.Type store, String root, String path, byte[] content, String author, String message, String branch)
 	{
 		synchronized(store)
 		{
-			path = Storage.normalize(path);
+			List<String> parts = pathParts(path);
 			String latestTreeSha = latestTree(store, root, branch);
-
-			// Create the object for the file itself
-			String newBlobSha = object(store, root, "blob", content);
-
-			// Rebuild the tree including the file
-			LinkedList<String> paths = new LinkedList<>();
-			for( String s : StringUtils.split(path, "/") ) paths.add(s);
-			String newTreeSha = rebuildTreeInsert(store, root, latestTreeSha, newBlobSha, paths);
-
-			// Save the commit
-			commit(store, root, newTreeSha, author, message, branch);
+			String blob = object(store, root, "blob", content);
+			String tree = putEntry(store, root, latestTreeSha, parts, 0, new TreeEntry("100644", parts.get(parts.size() - 1), blob), true);
+			commit(store, root, tree, author, message, branch);
 		}
 	}
 
@@ -968,49 +967,109 @@ public class Bare
 	}
 
 	/**
-	 * Rebuilds the tree files for the affected parts of the path to insert a new object blob
+	 * Splits a path into its names, each checked as a tree entry name (see {@link #checkEntryName(byte[])}) and as
+	 * text that has a UTF-8 form.
+	 *
+	 * @param path the path
+	 * @return the names, at least one
+	 * @throws IllegalArgumentException if the path is empty or holds an invalid name
+	 */
+	private static List<String> pathParts(String path)
+	{
+		path = Storage.normalize(path);
+		if( path == null || path.isEmpty() ) throw new IllegalArgumentException("Invalid path: empty");
+		List<String> parts = new ArrayList<>();
+		CharsetEncoder utf8 = StandardCharsets.UTF_8.newEncoder();
+		for( String name : StringUtils.split(path, "/") )
+		{
+			// strict: a lone surrogate has no UTF-8 form, a lenient encoder would write '?' instead
+			try
+			{
+				ByteBuffer encoded = utf8.encode(CharBuffer.wrap(name));
+				byte[] bytes = new byte[encoded.remaining()];
+				encoded.get(bytes);
+				checkEntryName(bytes);
+			}
+			catch(CharacterCodingException e) { throw new IllegalArgumentException("Invalid path: a name is not valid text"); }
+			parts.add(name);
+		}
+		return parts;
+	}
+
+	/**
+	 * Writes the trees along a path with the given entry at its end, creating the missing directories. A directory
+	 * on the way that is a file, or a file entry over a directory, is refused.
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
-	 * @param treeSha the current tree sha
-	 * @param blobSha the modified file blob
-	 * @param parts the path parts to the file
-	 * @return the new tree sha
+	 * @param treeSha the tree at this level, or null for a new directory
+	 * @param parts the names of the path
+	 * @param index the position of this level in the path
+	 * @param entry the entry to place at the end of the path
+	 * @param replace whether an existing file at the end of the path is replaced (its mode kept); otherwise any
+	 * existing entry there is refused
+	 * @return the id of the new tree at this level
+	 * @throws IllegalArgumentException if the path cannot hold the entry
 	 */
-	private static String rebuildTreeInsert(Storage.Type store, String root, String treeSha, String newBlobSha, LinkedList<String> parts)
+	private static String putEntry(Storage.Type store, String root, String treeSha, List<String> parts, int index, TreeEntry entry, boolean replace)
 	{
-		String name = parts.removeFirst();
-		List<TreeEntry> entries = (treeSha == null ? new ArrayList<>() : decodeTree(content(store, root, "tree", treeSha)));
+		List<TreeEntry> entries = treeSha == null ? new ArrayList<>() : decodeTree(content(store, root, "tree", treeSha));
+		String name = parts.get(index);
+		int i = findEntryIndex(entries, name);
 
-		if( parts.isEmpty() )
+		if( index == parts.size() - 1 )
 		{
-			// this is the file itself
-			int fileIdx = findEntryIndex(entries, name);
-			boolean found = fileIdx >= 0;
-			if( found ) entries.get(fileIdx).sha = newBlobSha;
-			if( !found )
-				entries.add(new TreeEntry("100644", name, newBlobSha));
+			if( i < 0 ) entries.add(entry);
+			else if( !replace ) throw new IllegalArgumentException("Path already exists: /" + String.join("/", parts));
+			else if( entries.get(i).isDir() || entry.isDir() ) throw new IllegalArgumentException("Path is a directory: /" + String.join("/", parts));
+			else entries.get(i).sha = entry.sha;
 		}
+		else if( i < 0 )
+			entries.add(new TreeEntry("40000", name, putEntry(store, root, null, parts, index + 1, entry, replace)));
+		else if( !entries.get(i).isDir() )
+			throw new IllegalArgumentException("Path lies under a file: /" + String.join("/", parts.subList(0, index + 1)));
 		else
-		{
-			// this is an intermediate directory
-			int idx = findDirIndex(entries, name);
-			boolean found = idx >= 0;
-			if( found ) entries.get(idx).sha = rebuildTreeInsert(store, root, entries.get(idx).sha, newBlobSha, parts);
-			if( !found )
-			{
-				String subtreeSha = rebuildTreeInsert(store, root, null, newBlobSha, parts);
-				entries.add(new TreeEntry("40000", name, subtreeSha));
-			}
-		}
+			entries.get(i).sha = putEntry(store, root, entries.get(i).sha, parts, index + 1, entry, replace);
 
 		return writeTree(store, root, entries);
 	}
 
 	/**
+	 * Writes the trees along a path without the entry at its end, removing the directories it leaves empty, as git
+	 * keeps no empty directory.
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param treeSha the tree at this level
+	 * @param parts the names of the path
+	 * @param index the position of this level in the path
+	 * @return the id of the new tree at this level, the same id when the path does not exist, or null when the tree
+	 * is left empty
+	 */
+	private static String removeEntry(Storage.Type store, String root, String treeSha, List<String> parts, int index)
+	{
+		List<TreeEntry> entries = decodeTree(content(store, root, "tree", treeSha));
+		int i = findEntryIndex(entries, parts.get(index));
+		if( i < 0 ) return treeSha;
+
+		if( index == parts.size() - 1 ) entries.remove(i);
+		else
+		{
+			if( !entries.get(i).isDir() ) return treeSha;
+			String child = removeEntry(store, root, entries.get(i).sha, parts, index + 1);
+			if( entries.get(i).sha.equals(child) ) return treeSha;
+			if( child == null ) entries.remove(i);
+			else entries.get(i).sha = child;
+		}
+
+		return entries.isEmpty() ? null : writeTree(store, root, entries);
+	}
+
+	/**
 	 * Decodes the content of the binary tree format, with the {@code git fsck} checks on entry names and order: every
 	 * entry name is valid (see {@link #checkEntryName(byte[])}), no two entries share a name, and the entries are
-	 * sorted by name bytes, a directory comparing as its name followed by {@code /}.
+	 * sorted by name bytes, a directory comparing as its name followed by {@code /}. Every name is valid UTF-8 and is
+	 * read as the text it encodes.
 	 *
 	 * @param data the tree binary content (inflated, without header)
 	 * @return the list of entries in the tree.
@@ -1020,6 +1079,7 @@ public class Bare
 	{
 		LinkedList<TreeEntry> entries = new LinkedList<>();
 		Set<String> names = new HashSet<>();
+		CharsetDecoder utf8 = StandardCharsets.UTF_8.newDecoder();
 		byte[] previous = null;
 		boolean previousDir = false;
 
@@ -1041,7 +1101,9 @@ public class Bare
 			if( i >= data.length ) throw new IllegalArgumentException("Corrupted tree object");
 			byte[] name = Arrays.copyOfRange(data, mark, i);
 			checkEntryName(name);
-			String entryName = new String(name, StandardCharsets.ISO_8859_1);
+			String entryName;
+			try { entryName = utf8.decode(ByteBuffer.wrap(name)).toString(); }
+			catch(CharacterCodingException e) { throw new IllegalArgumentException("Tree entry name is not UTF-8"); }
 			i++; // skip \0
 
 			// =========== PARSE FILE SHA
@@ -1209,7 +1271,8 @@ public class Bare
 	 */
 	private static byte[] encodeTree(List<TreeEntry> entries)
 	{
-		entries.sort(Comparator.comparing(e -> e.isDir() ? e.name + "/" : e.name));
+		// git order: by the UTF-8 bytes of the names, a directory comparing as its name followed by '/'
+		entries.sort((a, b) -> compareEntries(a.name.getBytes(StandardCharsets.UTF_8), a.isDir(), b.name.getBytes(StandardCharsets.UTF_8), b.isDir()));
 
 		ByteArrayOutputStream data = new ByteArrayOutputStream();
 		try
@@ -1246,16 +1309,10 @@ public class Bare
 		return -1;
 	}
 
-	private static int findDirIndex(List<TreeEntry> entries, String name)
-	{
-		for( int i = 0; i < entries.size(); i++ )
-			if( entries.get(i).isDir() && entries.get(i).name.equals(name) ) return i;
-		return -1;
-	}
-
 	/**
-	 * Removes a file or folder from the specified branch (or HEAD) and creates a new commit reflecting the deletion.
-	 * If the path or its parent directories do not exist, this is a no-op (no commit is made).
+	 * Removes a file or folder from the specified branch (or HEAD) and creates a new commit reflecting the deletion,
+	 * without the directories it leaves empty.
+	 * If the path does not exist (a parent directory is missing or is a file), this is a no-op (no commit is made).
 	 *
 	 * @param store   the storage backend
 	 * @param root    the root path of the bare Git repository
@@ -1272,114 +1329,20 @@ public class Bare
 			if( path == null || path.isBlank() ) return;
 
 			String latestTreeSha = latestTree(store, root, branch);
-			if( latestTreeSha == null ) return; // branch not found -> no-op
+			if( latestTreeSha == null ) return; // unborn branch: nothing to remove
 
-			// Split path
-			LinkedList<String> parts = new LinkedList<>();
-			for( String s : StringUtils.split(path, "/") ) parts.add(s);
-			if( parts.isEmpty() ) return;
-
-			// Walk from root to parent of target, collecting spine entries
-			// Each item: Tuple<dirNameOrNullAtRoot, entries>
-			LinkedList<Tuple<String, List<TreeEntry>>> spine = new LinkedList<>();
-			spine.add(Tuple.of(null, decodeTree(object(store, root, latestTreeSha).b))); // root entries
-
-			for( int d = 0; d < parts.size() - 1; d++ )
-			{
-				String seg = parts.get(d);
-				List<TreeEntry> parentEntries = spine.getLast().b;
-				int dirIdx = findDirIndex(parentEntries, seg);
-				TreeEntry dir = dirIdx >= 0 ? parentEntries.get(dirIdx) : null;
-				if( dir == null )
-				{
-					// parent directory in the path does not exist -> no-op
-					return;
-				}
-				spine.add(Tuple.of(seg, decodeTree(object(store, root, dir.sha).b)));
-			}
-
-			// Target leaf name and parent entries (root if depth == 1)
-			String leaf = parts.getLast();
-			List<TreeEntry> parentEntries = spine.getLast().b;
-
-			// Find target entry (file or dir) in parent
-			int leafPos = findEntryIndex(parentEntries, leaf);
-			if( leafPos < 0 ) return; // target not present -> no-op
-
-			// Remove the leaf entry
-			parentEntries.remove(leafPos);
-
-			// Special case: parent is root and we just edited it directly
-			if( spine.size() == 1 )
-			{
-				String newRootTreeSha = writeTree(store, root, parentEntries);
-				commit(store, root, newRootTreeSha, author, message, branch);
-				return;
-			}
-
-			// Otherwise, bubble up with pruning
-			boolean prune = parentEntries.isEmpty(); // if empty, remove this directory from its parent too (except root)
-			String childSha = null;
-
-			// If not empty, write the updated parent tree now
-			if( !prune )
-			{
-				childSha = writeTree(store, root, parentEntries);
-			}
-
-			// Walk ancestors from parent-of-leaf up to ROOT (level 0)
-			for( int level = spine.size() - 2; level >= 0; level-- )
-			{
-				List<TreeEntry> entries = new ArrayList<>(spine.get(level).b);
-				String childName = spine.get(level + 1).a; // the name of the directory at the next level down (never null here)
-
-				// Locate that child in this ancestor
-				int idx = findDirIndex(entries, childName);
-				if( idx < 0 ) return; // path broken above -> abort without commit (no writes have been persisted except trees without a commit)
-
-				if( prune )
-				{
-					// Remove now-empty child directory
-					entries.remove(idx);
-
-					if( entries.isEmpty() )
-					{
-						if( level == 0 )
-						{
-							// ROOT: cannot prune away the root; write empty root tree
-							childSha = writeTree(store, root, entries);
-							prune = false; // stop pruning
-						}
-						else
-						{
-							// keep pruning upward; no tree write at this level
-							childSha = null;
-							prune = true;
-						}
-					}
-					else
-					{
-						childSha = writeTree(store, root, entries);
-						prune = false; // pruning stops here
-					}
-				}
-				else
-				{
-					// Replace child's SHA with the updated subtree SHA
-					TreeEntry e = entries.get(idx);
-					entries.set(idx, new TreeEntry(e.mode, e.name, childSha));
-					childSha = writeTree(store, root, entries);
-				}
-			}
-
-			String newRootTreeSha = childSha; // set by the loop; guaranteed non-null because root is always written
-			commit(store, root, newRootTreeSha, author, message, branch);
+			List<String> parts = List.of(StringUtils.split(path, "/"));
+			String tree = removeEntry(store, root, latestTreeSha, parts, 0);
+			if( latestTreeSha.equals(tree) ) return; // path not found -> no-op
+			if( tree == null ) tree = writeTree(store, root, new ArrayList<>());
+			commit(store, root, tree, author, message, branch);
 		}
 	}
 
 
 	/**
-	 * Renames (moves) an existing file or folder within the same branch, creating a new commit.
+	 * Renames (moves) an existing file or folder within the same branch, creating a new commit. The missing
+	 * directories of the destination are created, and the directories the source leaves empty are removed.
 	 *
 	 * @param store   storage backend
 	 * @param root    bare repo root
@@ -1388,6 +1351,8 @@ public class Bare
 	 * @param author  author
 	 * @param message commit message
 	 * @param branch  target branch (null/empty => HEAD)
+	 * @throws IllegalArgumentException if the source does not exist, the destination exists, lies inside the source,
+	 * lies under a file or holds an invalid name (nothing is committed)
 	 */
 	public static void rename(Storage.Type store, String root, String oldPath, String newPath, String author, String message, String branch)
 	{
@@ -1395,297 +1360,20 @@ public class Bare
 		{
 			oldPath = Storage.normalize(oldPath);
 			newPath = Storage.normalize(newPath);
-			if( Objects.equals(oldPath, newPath) ) return;
+			List<String> from = pathParts(oldPath);
+			List<String> to = pathParts(newPath);
+			if( oldPath.equals(newPath) && findEntry(store, root, oldPath, branch) != null ) return;
+			if( newPath.startsWith(oldPath + "/") )
+				throw new IllegalArgumentException("Destination lies inside the source: " + newPath);
 
 			String latestTreeSha = latestTree(store, root, branch);
-			if( latestTreeSha == null ) throw new IllegalArgumentException("Branch not found");
+			TreeEntry source = findEntry(store, root, oldPath, branch);
+			if( source == null ) throw new IllegalArgumentException("Source not found: " + oldPath);
+			if( findEntry(store, root, newPath, branch) != null ) throw new IllegalArgumentException("Destination already exists: " + newPath);
 
-			// Resolve source entry (file or dir) and forbid destination if it exists (file or dir)
-			TreeEntry srcEntry = findEntry(store, root, oldPath, branch);
-			if( srcEntry == null ) throw new IllegalArgumentException("Source does not exist");
-			if( findEntry(store, root, newPath, branch) != null ) throw new IllegalArgumentException("Destination already exists");
-
-			// If source is a directory, forbid moving inside itself
-			if( srcEntry.isDir() )
-			{
-				if( newPath.startsWith(oldPath.endsWith("/") ? oldPath : oldPath + "/") )
-					throw new IllegalArgumentException("Destination is inside the source folder");
-			}
-
-			// Split paths
-			LinkedList<String> oldParts = new LinkedList<>();
-			for( String s : StringUtils.split(oldPath, "/") ) oldParts.add(s);
-			LinkedList<String> newParts = new LinkedList<>();
-			for( String s : StringUtils.split(newPath, "/") ) newParts.add(s);
-			if( oldParts.isEmpty() || newParts.isEmpty() ) throw new IllegalArgumentException("Invalid paths");
-
-			// Longest common prefix
-			int longestCommonPrefix = 0;
-			while( longestCommonPrefix < oldParts.size() && longestCommonPrefix < newParts.size()
-					&& Objects.equals(oldParts.get(longestCommonPrefix), newParts.get(longestCommonPrefix)) )
-				longestCommonPrefix++;
-
-			// Build COMMON spine from root to LCA (inclusive). Tuple<nameOrNullAtRoot, entries>
-			LinkedList<Tuple<String, List<TreeEntry>>> common = new LinkedList<>();
-			common.add(Tuple.of(null, decodeTree(object(store, root, latestTreeSha).b))); // root entries
-
-			String walkSha = latestTreeSha;
-			for( int d = 0; d < longestCommonPrefix; d++ )
-			{
-				String name = oldParts.get(d);
-				int dirIdx = findDirIndex(common.getLast().b, name);
-				TreeEntry dir = dirIdx >= 0 ? common.getLast().b.get(dirIdx) : null;
-				if( dir == null ) throw new IllegalStateException("Broken common spine at: " + name);
-				walkSha = dir.sha;
-				common.add(Tuple.of(name, decodeTree(object(store, root, walkSha).b)));
-			}
-			// LCA entries = common.getLast().b
-
-			// REMOVE chain: from old parent down to just above the leaf (so we mutate the parent first)
-			LinkedList<Tuple<String, List<TreeEntry>>> removeChain = new LinkedList<>();
-			if( oldParts.size() - 2 >= longestCommonPrefix )
-			{
-				List<TreeEntry> curEntries = common.getLast().b;
-				for( int d = longestCommonPrefix; d <= oldParts.size() - 2; d++ )
-				{
-					String seg = oldParts.get(d);
-					int dirIdx = findDirIndex(curEntries, seg);
-					TreeEntry dir = dirIdx >= 0 ? curEntries.get(dirIdx) : null;
-					if( dir == null ) throw new IllegalStateException("Old branch missing at: " + seg);
-					List<TreeEntry> childEntries = decodeTree(object(store, root, dir.sha).b);
-					removeChain.add(Tuple.of(seg, childEntries));
-					curEntries = childEntries;
-				}
-			}
-
-			// ADD chain: from LCA down to new parent (create missing parents)
-			LinkedList<Tuple<String, List<TreeEntry>>> add = new LinkedList<>();
-			{
-				List<TreeEntry> curEntries = common.getLast().b;
-				for( int d = longestCommonPrefix; d <= newParts.size() - 2; d++ )
-				{
-					String seg = newParts.get(d);
-					int dirIdx = findDirIndex(curEntries, seg);
-					TreeEntry dir = dirIdx >= 0 ? curEntries.get(dirIdx) : null;
-					if( dir == null )
-					{
-						// create placeholder child entries (empty dir)
-						List<TreeEntry> emptyEntries = new ArrayList<>();
-						add.add(Tuple.of(seg, emptyEntries));
-						// synthetic reference so we can continue walking
-						curEntries.add(new TreeEntry("40000", seg, "<pending>"));
-					}
-					else
-					{
-						List<TreeEntry> childEntries = decodeTree(object(store, root, dir.sha).b);
-						add.add(Tuple.of(seg, childEntries));
-						curEntries = childEntries;
-					}
-				}
-			}
-
-			String oldLeafName = oldParts.getLast();
-			String newLeafName = newParts.getLast();
-			final String movedMode = srcEntry.mode;  // keep original mode (file/dir/symlink/submodule)
-			final String movedSha  = srcEntry.sha;   // reattach same object/subtree
-
-			// Fast path: same parent, just rename entry
-			boolean sameParent = (oldParts.size() == newParts.size() && longestCommonPrefix == oldParts.size() - 1);
-			if( sameParent )
-			{
-				List<TreeEntry> parentEntries = common.getLast().b;
-
-				// collision at destination name (any type)
-				if( findEntryIndex(parentEntries, newLeafName) >= 0 )
-					throw new IllegalArgumentException("Destination already exists");
-
-				// remove old entry (any type)
-				int oldPos = findEntryIndex(parentEntries, oldLeafName);
-				if( oldPos < 0 ) throw new IllegalStateException("Old entry vanished in parent");
-				parentEntries.remove(oldPos);
-
-				// insert same SHA with new name and original mode
-				parentEntries.add(new TreeEntry(movedMode, newLeafName, movedSha));
-				String parentSha = writeTree(store, root, parentEntries);
-
-				// bubble up through COMMON to root
-				String childSha = parentSha;
-				for( int up = common.size() - 2; up >= 0; up-- )
-				{
-					List<TreeEntry> entries = new ArrayList<>(common.get(up).b);
-					String childName = common.get(up + 1).a;
-					if( childName != null )
-					{
-						int upIdx = findDirIndex(entries, childName);
-						if( upIdx >= 0 )
-							entries.set(upIdx, new TreeEntry(entries.get(upIdx).mode, entries.get(upIdx).name, childSha));
-					}
-					childSha = writeTree(store, root, entries);
-				}
-				String newRootTreeSha = childSha;
-				commit(store, root, newRootTreeSha, author, message, branch);
-				return;
-			}
-
-			// General case: different parents
-			String updatedOldBranchChildSha; // may become null if pruning removes the first differing child under LCA
-			{
-				// parent entries of the leaf are either last of removeChain, else LCA
-				List<TreeEntry> curEntries = removeChain.isEmpty() ? common.getLast().b : removeChain.getLast().b;
-
-				// Ensure the leaf exists in that parent (any type)
-				int pos = findEntryIndex(curEntries, oldLeafName);
-				if( pos < 0 ) throw new IllegalStateException("Old entry not found in its parent");
-				curEntries.remove(pos);
-
-				boolean pruneBranch = curEntries.isEmpty();
-				String childSha = null;
-				if( !pruneBranch )
-				{
-					childSha = writeTree(store, root, curEntries);
-				}
-
-				// bubble towards LCA across removeChain (parent-of-leaf up to just below LCA), pruning empty dirs
-				for( int i = removeChain.size() - 1; i >= 0; i-- )
-				{
-					String dirName = removeChain.get(i).a;
-					List<TreeEntry> parentEntries =
-							(i == 0) ? new ArrayList<>(common.getLast().b) : new ArrayList<>(removeChain.get(i - 1).b);
-
-					int idx = findDirIndex(parentEntries, dirName);
-
-					if( idx < 0 ) throw new IllegalStateException("Ancestor dir missing on old branch: " + dirName);
-
-					if( pruneBranch )
-					{
-						parentEntries.remove(idx);
-						if( parentEntries.isEmpty() )
-						{
-							pruneBranch = true;
-							childSha = null;
-						}
-						else
-						{
-							childSha = writeTree(store, root, parentEntries);
-							pruneBranch = false;
-						}
-					}
-					else
-					{
-						TreeEntry e = parentEntries.get(idx);
-						parentEntries.set(idx, new TreeEntry(e.mode, e.name, childSha));
-						childSha = writeTree(store, root, parentEntries);
-					}
-				}
-				updatedOldBranchChildSha = childSha; // null if the first differing child under LCA got pruned away
-			}
-
-			// Destination branch: create missing parents, insert the entry with original mode+sha, bubble up to LCA
-			String updatedNewBranchChildSha;
-			{
-				List<TreeEntry> parentEntriesAtLevel = common.getLast().b;
-
-				// descend via ADD chain creating dirs as needed (already represented in 'add')
-				for( int i = 0; i <= add.size() - 1; i++ )
-				{
-					String seg = add.get(i).a;
-					List<TreeEntry> entriesHere = add.get(i).b;
-
-					int existingIdx = findDirIndex(parentEntriesAtLevel, seg);
-					if( existingIdx < 0 )
-					{
-						// write empty child dir
-						String newDirSha = writeTree(store, root, entriesHere);
-						parentEntriesAtLevel.add(new TreeEntry("40000", seg, newDirSha));
-						// write parent to stabilize state (helps when bubbling later)
-						writeTree(store, root, parentEntriesAtLevel);
-						// descend into the new empty dir
-						parentEntriesAtLevel = entriesHere;
-					}
-					else
-					{
-						parentEntriesAtLevel = entriesHere;
-					}
-				}
-
-				// At new parent: forbid collision on newLeafName (file or dir)
-				if( findEntryIndex(parentEntriesAtLevel, newLeafName) >= 0 )
-					throw new IllegalArgumentException("Destination already exists");
-
-				// Insert with original mode + sha (works for blob/dir/symlink/submodule)
-				parentEntriesAtLevel.add(new TreeEntry(movedMode, newLeafName, movedSha));
-				String childSha = writeTree(store, root, parentEntriesAtLevel);
-
-				// Bubble up along ADD chain to LCA
-				for( int i = add.size() - 1; i >= 0; i-- )
-				{
-					String dirName = add.get(i).a;
-					List<TreeEntry> parentEntries =
-							(i == 0) ? new ArrayList<>(common.getLast().b) : new ArrayList<>(add.get(i - 1).b);
-
-					int idx = findDirIndex(parentEntries, dirName);
-
-					if( idx < 0 )
-						parentEntries.add(new TreeEntry("40000", dirName, childSha));
-					else
-					{
-						TreeEntry e = parentEntries.get(idx);
-						parentEntries.set(idx, new TreeEntry(e.mode, e.name, childSha));
-					}
-					childSha = writeTree(store, root, parentEntries);
-				}
-				updatedNewBranchChildSha = childSha;
-			}
-
-			// Stitch at LCA and bubble to root
-			{
-				List<TreeEntry> lcaEntries = new ArrayList<>(common.getLast().b);
-
-				// Old child under LCA: replace with updatedOldBranchChildSha, or remove if pruned entirely
-				if( longestCommonPrefix < oldParts.size() )
-				{
-					String oldChildName = oldParts.get(longestCommonPrefix);
-					int idx = findDirIndex(lcaEntries, oldChildName);
-					if( idx >= 0 )
-					{
-						if( updatedOldBranchChildSha == null ) lcaEntries.remove(idx);
-						else {
-							TreeEntry e = lcaEntries.get(idx);
-							lcaEntries.set(idx, new TreeEntry(e.mode, e.name, updatedOldBranchChildSha));
-						}
-					}
-				}
-
-				// New child under LCA: add or replace with updatedNewBranchChildSha
-				if( longestCommonPrefix < newParts.size() )
-				{
-					String newChildName = newParts.get(longestCommonPrefix);
-					int idx = findDirIndex(lcaEntries, newChildName);
-					if( idx < 0 )
-						lcaEntries.add(new TreeEntry("40000", newChildName, updatedNewBranchChildSha));
-					else {
-						TreeEntry e = lcaEntries.get(idx);
-						lcaEntries.set(idx, new TreeEntry(e.mode, e.name, updatedNewBranchChildSha));
-					}
-				}
-
-				String childSha = writeTree(store, root, lcaEntries);
-
-				for( int up = common.size() - 2; up >= 0; up-- )
-				{
-					List<TreeEntry> entries = new ArrayList<>(common.get(up).b);
-					String childName = common.get(up + 1).a;
-					if( childName != null )
-					{
-						int upIdx = findDirIndex(entries, childName);
-						if( upIdx >= 0 )
-							entries.set(upIdx, new TreeEntry(entries.get(upIdx).mode, entries.get(upIdx).name, childSha));
-					}
-					childSha = writeTree(store, root, entries);
-				}
-				String newRootTreeSha = childSha;
-				commit(store, root, newRootTreeSha, author, message, branch);
-			}
+			String tree = removeEntry(store, root, latestTreeSha, from, 0);
+			tree = putEntry(store, root, tree, to, 0, new TreeEntry(source.mode, to.get(to.size() - 1), source.sha), false);
+			commit(store, root, tree, author, message, branch);
 		}
 	}
 
