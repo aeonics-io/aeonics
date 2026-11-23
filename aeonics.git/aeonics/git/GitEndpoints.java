@@ -83,8 +83,8 @@ public class GitEndpoints
 		String token = credentials.substring(colon + 1);
 		Token t = Manager.of(Security.class).authenticate(token, false);
 		User.Type user = t == null ? null : t.user();
-		// the login is the name of the user, in any letter case
-		if( user == null || !user.name().equalsIgnoreCase(credentials.substring(0, colon)) ) return null;
+		// the login is the name of the user, in any letter case and trimmed
+		if( user == null || !user.name().equalsIgnoreCase(credentials.substring(0, colon).strip()) ) return null;
 		Manager.of(Security.class).authenticate(token, true);
 
 		String scope = Manager.of(Config.class).get(Git.class, "scope").asString();
