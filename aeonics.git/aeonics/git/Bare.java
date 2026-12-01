@@ -1235,7 +1235,8 @@ public class Bare
 		{
 			if( line.startsWith("tree ") ) tree = line.substring(5).trim();
 			else if( line.startsWith("parent ") ) parents.add(line.substring(7).trim());
-			else if( line.isBlank() ) break;
+			// the headers end at the first empty line: a continuation line of a header (a signature) starts with a space
+			else if( line.isEmpty() ) break;
 		}
 		return Tuple.of(tree, parents);
 	}
@@ -1519,7 +1520,7 @@ public class Bare
 				for( String line : lines )
 				{
 					if( inMessage ) msgBuilder.append(line).append("\n");
-					else if( line.startsWith("author") )
+					else if( line.startsWith("author ") )
 					{
 						// example: author John Doe <john@example.com> 1722783600 +0200
 						String[] tokens = line.substring(7).trim().split(" ");
@@ -1529,7 +1530,8 @@ public class Bare
 							entry.b = Long.parseLong(tokens[tokens.length - 2]) * 1000;
 						}
 					}
-					else if( line.isBlank() ) inMessage = true;
+					// the message starts after the first empty line: a continuation line of a header (a signature) starts with a space
+					else if( line.isEmpty() ) inMessage = true;
 				}
 				entry.c = msgBuilder.toString().trim();
 
@@ -1566,7 +1568,8 @@ public class Bare
 		if( commit == null || !"commit".equals(commit.a) ) return 0L;
 		for( String line : new String(commit.b, StandardCharsets.UTF_8).split("\n") )
 		{
-			if( line.isBlank() ) break;
+			// the headers end at the first empty line: a continuation line of a header (a signature) starts with a space
+			if( line.isEmpty() ) break;
 			if( !line.startsWith("committer ") ) continue;
 			// example: committer John Doe <john@example.com> 1722783600 +0200
 			String[] tokens = line.trim().split(" ");
