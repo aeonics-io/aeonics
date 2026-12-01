@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.zip.DeflaterOutputStream;
@@ -1437,7 +1438,7 @@ public class Bare
 	}
 
 	/**
-	 * Returns the history of all modifications of the specified file path
+	 * Returns the history of all modifications of the specified file path, newest first
 	 *
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
@@ -1447,12 +1448,29 @@ public class Bare
 	 */
 	public static List<Quadruple<String, Long, String, String>> history(Storage.Type store, String root, String ref, String path) throws Exception
 	{
+		return history(store, root, ref, path, 0);
+	}
+
+	/**
+	 * Returns the most recent modifications of the specified file path, newest first: the commits are visited by
+	 * commit time, as git log does, and the walk stops once the limit is reached
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param ref the branch or tag to start from
+	 * @param path the path to inspect
+	 * @param limit the maximum number of modifications to return, no limit when 0 or less
+	 * @return the list of commits (author, date, message, sha)
+	 */
+	public static List<Quadruple<String, Long, String, String>> history(Storage.Type store, String root, String ref, String path, int limit) throws Exception
+	{
 		if( path == null || path.isBlank() || path.endsWith("/") )
 			throw new IllegalArgumentException("Invalid path: " + path);
 
 		Set<String> seenCommits = new HashSet<>();
 		List<Quadruple<String, Long, String, String>> result = new ArrayList<>();
-		Deque<String> stack = new ArrayDeque<>();
+		// the commits to visit, the most recent first (ties by sha, so that the order is stable)
+		PriorityQueue<Tuple<Long, String>> queue = new PriorityQueue<>((x, y) -> x.a.equals(y.a) ? x.b.compareTo(y.b) : Long.compare(y.a, x.a));
 
 		String sha = latestCommit(store, root, ref);
 		if( sha == null ) throw new IllegalArgumentException("Invalid ref: " + ref);
@@ -1460,11 +1478,11 @@ public class Bare
 		// history ends at the shallow boundary, the parents of those commits are not stored
 		Set<String> boundary = shallow(store, root);
 
-		stack.push(sha);
+		queue.add(Tuple.of(commitTime(store, root, sha), sha));
 
-		while( !stack.isEmpty() )
+		while( !queue.isEmpty() )
 		{
-			sha = stack.pop();
+			sha = queue.poll().b;
 			if( !seenCommits.add(sha) ) continue;
 
 			// fetch the commit object
@@ -1524,11 +1542,37 @@ public class Bare
 				}
 
 				result.add(entry);
+				if( limit > 0 && result.size() >= limit ) return result;
 			}
 
-			stack.addAll(parents);
+			for( String parent : parents )
+				if( !seenCommits.contains(parent) ) queue.add(Tuple.of(commitTime(store, root, parent), parent));
 		}
 
 		return result;
+	}
+
+	/**
+	 * Returns the committer time of a commit, 0 when the commit is not stored or has no committer line
+	 *
+	 * @param store the storage backend
+	 * @param root the root path of the bare Git repository
+	 * @param sha the commit sha
+	 * @return the committer time in seconds
+	 */
+	private static long commitTime(Storage.Type store, String root, String sha) throws Exception
+	{
+		Tuple<String, byte[]> commit = object(store, root, sha);
+		if( commit == null || !"commit".equals(commit.a) ) return 0L;
+		for( String line : new String(commit.b, StandardCharsets.UTF_8).split("\n") )
+		{
+			if( line.isBlank() ) break;
+			if( !line.startsWith("committer ") ) continue;
+			// example: committer John Doe <john@example.com> 1722783600 +0200
+			String[] tokens = line.trim().split(" ");
+			try { return tokens.length >= 3 ? Long.parseLong(tokens[tokens.length - 2]) : 0L; }
+			catch(NumberFormatException e) { return 0L; }
+		}
+		return 0L;
 	}
 }
