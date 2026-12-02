@@ -1203,9 +1203,10 @@ public class Bare
 	}
 
 	/**
-	 * Tells whether Windows may resolve a name to {@code .git}, as git checks it: a path segment (separated by
-	 * {@code /} or {@code \}) made of {@code .git} or of its short name {@code git~1}, in any case, followed only by
-	 * spaces and dots up to the end of the segment or an alternate stream marker {@code :}.
+	 * Tells whether Windows may resolve a name to {@code .git}, as git checks it: {@code .git} or its short name
+	 * {@code git~1}, in any case, followed only by spaces and dots up to the end or an alternate stream marker
+	 * {@code :}. A {@code /} is refused before this check; a name holding a backslash, which Windows also reads as a
+	 * separator, is refused on its own by the storage path rule that every caller applies after this check.
 	 *
 	 * @param name the raw entry name
 	 * @return true if the name resolves to {@code .git} on Windows
@@ -1213,21 +1214,16 @@ public class Bare
 	private static boolean isNtfsDotGit(byte[] name)
 	{
 		String text = new String(name, StandardCharsets.ISO_8859_1);
-		for( String segment : text.split("[/\\\\]", -1) )
-		{
-			int skip;
-			if( segment.regionMatches(true, 0, ".git", 0, 4) ) skip = 4;
-			else if( segment.regionMatches(true, 0, "git~1", 0, 5) ) skip = 5;
-			else continue;
+		int skip;
+		if( text.regionMatches(true, 0, ".git", 0, 4) ) skip = 4;
+		else if( text.regionMatches(true, 0, "git~1", 0, 5) ) skip = 5;
+		else return false;
 
-			int end = segment.indexOf(':', skip);
-			if( end < 0 ) end = segment.length();
-			boolean only = true;
-			for( int k = skip; k < end && only; k++ )
-				only = segment.charAt(k) == ' ' || segment.charAt(k) == '.';
-			if( only ) return true;
-		}
-		return false;
+		int end = text.indexOf(':', skip);
+		if( end < 0 ) end = text.length();
+		for( int k = skip; k < end; k++ )
+			if( text.charAt(k) != ' ' && text.charAt(k) != '.' ) return false;
+		return true;
 	}
 
 	/**
