@@ -985,6 +985,7 @@ public class Bare
 				checkEntryName(bytes);
 			}
 			catch(CharacterCodingException e) { throw new IllegalArgumentException("Invalid path: a name is not valid text"); }
+			checkStorableName(name);
 			parts.add(name);
 		}
 		return parts;
@@ -1063,7 +1064,8 @@ public class Bare
 	 * Decodes the content of the binary tree format, with the {@code git fsck} checks on entry names and order: every
 	 * entry name is valid (see {@link #checkEntryName(byte[])}), no entry points to the null id, no two entries share
 	 * a name, and the entries are sorted by name bytes, a directory comparing as its name followed by {@code /}. Every
-	 * name is valid UTF-8 and is read as the text it encodes.
+	 * name is valid UTF-8, is read as the text it encodes, and is one a storage path holds as it is (see
+	 * {@link #checkStorableName(String)}). A name is shown escaped in an error message (see {@link #shown(String)}).
 	 *
 	 * @param data the tree binary content (inflated, without header)
 	 * @return the list of entries in the tree.
@@ -1098,21 +1100,22 @@ public class Bare
 			String entryName;
 			try { entryName = utf8.decode(ByteBuffer.wrap(name)).toString(); }
 			catch(CharacterCodingException e) { throw new IllegalArgumentException("Tree entry name is not UTF-8"); }
+			checkStorableName(entryName);
 			i++; // skip \0
 
 			// =========== PARSE FILE SHA
 			if( i + 20 > data.length) throw new IllegalArgumentException("Corrupted tree object");
 			String sha = sha2hex(data, i);
 			if( sha.equals("0000000000000000000000000000000000000000") )
-				throw new IllegalArgumentException("Tree entry pointing to the null id: " + entryName);
+				throw new IllegalArgumentException("Tree entry pointing to the null id: " + shown(entryName));
 			i += 20;
 
 			// =========== CHECK ORDER: by name bytes, a directory comparing as its name followed by '/'
 			boolean dir = mode.equals("40000");
 			if( !names.add(entryName) )
-				throw new IllegalArgumentException("Duplicate tree entry name: " + entryName);
+				throw new IllegalArgumentException("Duplicate tree entry name: " + shown(entryName));
 			if( previous != null && compareEntries(previous, previousDir, name, dir) > 0 )
-				throw new IllegalArgumentException("Tree entries are not sorted: " + entryName);
+				throw new IllegalArgumentException("Tree entries are not sorted: " + shown(entryName));
 			previous = name;
 			previousDir = dir;
 
@@ -1133,12 +1136,50 @@ public class Bare
 	 */
 	private static void checkEntryName(byte[] name)
 	{
-		String text = new String(name, StandardCharsets.ISO_8859_1);
+		// each raw byte as one char, so that a name that is not text is shown byte by byte
+		String text = shown(new String(name, StandardCharsets.ISO_8859_1));
 		if( name.length == 0 ) throw new IllegalArgumentException("Empty tree entry name");
 		if( name.length > 4096 ) throw new IllegalArgumentException("Tree entry name longer than 4096 bytes");
 		if( text.equals(".") || text.equals("..") ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
 		if( text.indexOf('/') >= 0 ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
 		if( isNtfsDotGit(name) || SpecialNames.isHfsDot(name, "git") ) throw new IllegalArgumentException("Illegal tree entry name: " + text);
+	}
+
+	/**
+	 * Refuses a tree entry name that a storage path cannot hold as it is: a name the storage path rule refuses (a
+	 * character that is not printable text) or changes (a backslash, which a storage path reads as a separator, or a
+	 * blank name). Such a name is refused as git refuses an illegal name, so that every stored entry can be read
+	 * and written through the storage.
+	 *
+	 * @param name the decoded entry name
+	 * @throws IllegalArgumentException if the name is refused
+	 */
+	private static void checkStorableName(String name)
+	{
+		String stored;
+		try { stored = Storage.normalize(name); }
+		catch(IllegalArgumentException e) { stored = null; }
+		if( !name.equals(stored) ) throw new IllegalArgumentException("Illegal tree entry name: " + shown(name));
+	}
+	
+	/**
+	 * Returns a tree entry name as shown in an error message, never written as is to the client: printable ASCII is
+	 * kept, a backslash is doubled, and every other char is written as a Java escape: a backslash, {@code u} and
+	 * its four hex digits.
+	 *
+	 * @param name the name
+	 * @return the printable ASCII text of the name
+	 */
+	private static String shown(String name)
+	{
+		StringBuilder shown = new StringBuilder();
+		for( char c : name.toCharArray() )
+		{
+			if( c == '\\' ) shown.append("\\\\");
+			else if( c >= 0x20 && c < 0x7F ) shown.append(c);
+			else shown.append(String.format("\\u%04X", (int) c));
+		}
+		return shown.toString();
 	}
 
 	/**
