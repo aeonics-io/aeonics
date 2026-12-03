@@ -215,12 +215,13 @@ public class Bare
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
 	 * @param ref the branch or tag name. It must be a valid branch or tag name. If null, the git HEAD is used.
-	 * @return the list of all entries. Directories are suffixed by "/" character.
+	 * @return the list of all entries. Directories are suffixed by "/" character. A branch without any commit yet,
+	 * as in a new repository, holds no entry: the list is empty.
 	 */
 	public static List<String> list(Storage.Type store, String root, String ref)
 	{
 		String tree = latestTree(store, root, ref);
-		if( tree == null ) throw new IllegalArgumentException("No tree in commit");
+		if( tree == null ) return new ArrayList<>();
 
 		List<String> list = new ArrayList<>();
 		list.addAll(listRecursive(store, root, tree, null).keySet());
@@ -233,7 +234,8 @@ public class Bare
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
 	 * @param ref the branch or tag name. It must be a valid branch or tag name. If null, the git HEAD is used.
-	 * @return the sha of the root tree object, or null if not found
+	 * @return the sha of the root tree object, or null if the branch has no commit yet
+	 * @throws IllegalArgumentException if the ref is neither a branch nor a tag of the repository
 	 */
 	public static String latestTree(Storage.Type store, String root, String ref)
 	{
@@ -248,7 +250,8 @@ public class Bare
 	 * @param store the storage backend
 	 * @param root the root path of the bare Git repository
 	 * @param ref the branch or tag name. It must be a valid branch or tag name. If null, the git HEAD is used.
-	 * @return the sha of the root tree object, or null if not found
+	 * @return the sha of the latest commit, or null if the branch has no commit yet
+	 * @throws IllegalArgumentException if the ref is neither a branch nor a tag of the repository
 	 */
 	public static String latestCommit(Storage.Type store, String root, String ref)
 	{
