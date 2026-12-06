@@ -74,26 +74,40 @@ public class GitEndpoints
 		String header = request.get("headers").asString("authorization");
 		if( !header.regionMatches(true, 0, "Basic ", 0, 6) ) return null;
 
+		// the typed login is never logged: people type their token in the login field
 		String credentials;
 		try { credentials = new String(Base64.getDecoder().decode(header.substring(6).trim()), StandardCharsets.UTF_8); }
-		catch(IllegalArgumentException e) { return null; }
+		catch(IllegalArgumentException e) { refused(repo, operation); return null; }
 		int colon = credentials.indexOf(':');
-		if( colon < 0 ) return null;
+		if( colon < 0 ) { refused(repo, operation); return null; }
 
 		String token = credentials.substring(colon + 1);
 		Token t = Manager.of(Security.class).authenticate(token, false);
 		User.Type user = t == null ? null : t.user();
 		// the login is the name of the user, in any letter case and trimmed
-		if( user == null || !user.name().equalsIgnoreCase(credentials.substring(0, colon).strip()) ) return null;
+		if( user == null || !user.name().equalsIgnoreCase(credentials.substring(0, colon).strip()) ) { refused(repo, operation); return null; }
 		Manager.of(Security.class).authenticate(token, true);
 
 		String scope = Manager.of(Config.class).get(Git.class, "scope").asString();
 		if( scope == null || scope.isEmpty() ) scope = "git";
-		if( !t.inScope(scope) ) throw new HttpException(403, "Invalid scope");
-		if( !Manager.of(Security.class).granted(user, "git", Data.map().put("repo", repo).put("operation", operation)) )
-			throw new HttpException(403, "Access denied");
+		if( !t.inScope(scope) || !Manager.of(Security.class).granted(user, "git", Data.map().put("repo", repo).put("operation", operation)) )
+		{
+			Manager.of(Logger.class).audit(Security.class, "Git {} on {} refused for {}", operation, repo, user.name());
+			throw new HttpException(403, t.inScope(scope) ? "Access denied" : "Invalid scope");
+		}
 
 		return user;
+	}
+
+	/**
+	 * Logs a git request whose credentials do not identify a user
+	 *
+	 * @param repo the repository name, as written in the request url
+	 * @param operation the operation on the repository
+	 */
+	private static void refused(String repo, String operation)
+	{
+		Manager.of(Logger.class).audit(Security.class, "Git {} on {} refused: invalid credentials", operation, repo);
 	}
 
 	/**
@@ -395,9 +409,11 @@ public class GitEndpoints
 						}
 
 						response = ProtocolV1.encodeReceiveResponse(refs, status);
+						Manager.of(Logger.class).audit(Security.class, "Git push to {} by {} accepted", repoName, user.name());
 					}
 					catch(Exception e)
 					{
+						Manager.of(Logger.class).audit(Security.class, "Git push to {} by {} refused: {}", repoName, user.name(), e.getMessage());
 						Manager.of(Logger.class).info(Git.class, e);
 						response = ProtocolV1.encodeReceiveError((e instanceof HttpException ? ((HttpException)e).data.toString() : e.getMessage()));
 					}
